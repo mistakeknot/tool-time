@@ -24,7 +24,6 @@ class TestStructure(StructuralTests):
         expected = {
             "bump-version.sh",
             "check-versions.sh",
-            "emit-interspect-evidence.sh",
             "validate-gitleaks-waivers.sh",
         }
         found = {s.name for s in scripts_dir.glob("*.sh")}

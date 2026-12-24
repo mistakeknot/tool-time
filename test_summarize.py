@@ -435,8 +435,8 @@ class TestScanInstalledPlugins:
 
 
 class TestAtomicStatsWrite:
-    """stats.json is read in parallel (maintain.py, the interspect
-    evidence bridge) — main() must swap a fully-written tempfile into
+    """stats.json can be read while it is being rewritten (maintain.py,
+    the skills) — main() must swap a fully-written tempfile into
     place so a reader can never see a torn file."""
 
     def _run_main(self, data_dir: Path, replace_side_effect=None):

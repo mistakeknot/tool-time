@@ -56,11 +56,6 @@
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh"
             ]
-          },
-          {
-            "type": "command",
-            "command": "INPUT=$(cat); echo \"$INPUT\" | bash \"$CLAUDE_PLUGIN_ROOT/scripts/emit-interspect-evidence.sh\" 2>/dev/null || true",
-            "timeout": 15
           }
         ]
       }
