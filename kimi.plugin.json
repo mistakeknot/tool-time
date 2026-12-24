@@ -1,6 +1,6 @@
 {
   "name": "tool-time",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "description": "Tool usage analytics for Claude Code. Tracks tool patterns via hooks, detects inefficiencies, and offers community comparison with anonymized data.",
   "license": "MIT",
   "keywords": [
@@ -38,11 +38,6 @@
       "event": "SessionEnd",
       "command": "bash",
       "timeout": 10
-    },
-    {
-      "event": "SessionEnd",
-      "command": "INPUT=$(cat); echo \"$INPUT\" | bash \"$KIMI_PLUGIN_ROOT/scripts/emit-interspect-evidence.sh\" 2>/dev/null || true",
-      "timeout": 15
     }
   ]
 }

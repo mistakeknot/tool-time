@@ -14,8 +14,7 @@
   ],
   "companions": {
     "recommended": [
-      "intercheck",
-      "interspect"
+      "intercheck"
     ],
     "optional": [
       "interstat"

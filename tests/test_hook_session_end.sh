@@ -161,16 +161,62 @@ assert_no_file "upload.py stays gated on summarize success" "$MARKER_DIR/upload.
 
 echo ""
 echo "=== Group 7: hooks.json wires summarize.py only via hook.sh (no parallel race) ==="
-# Regression: the second SessionEnd command used to run its own summarize.py
-# in parallel with hook.sh's, racing on stats.json. The interspect-evidence
-# bridge (with its INPUT capture) must remain intact.
+# Regression: a second SessionEnd command used to run its own summarize.py
+# in parallel with hook.sh's, racing on stats.json.
 HOOKS_JSON="$PLUGIN_ROOT/hooks/hooks.json"
 SUMMARIZE_REFS=$(grep -c 'summarize\.py' "$HOOKS_JSON" || true)
 assert_eq "no direct summarize.py invocation in hooks.json" "$SUMMARIZE_REFS" "0"
-BRIDGE_REFS=$(grep -c 'emit-interspect-evidence\.sh' "$HOOKS_JSON" || true)
-assert_eq "interspect evidence bridge still registered" "$BRIDGE_REFS" "1"
-INPUT_CAPTURE=$(grep -c 'INPUT=\$(cat)' "$HOOKS_JSON" || true)
-assert_eq "evidence command still captures stdin INPUT" "$INPUT_CAPTURE" "1"
+
+echo ""
+echo "=== Group 8: tool-time never writes into Interspect ==="
+# tool-time used to copy tool patterns into Interspect's evidence store when a
+# session ended. Interspect no longer collects evidence automatically, so the
+# bridge is gone. For each host, run every registered SessionEnd command against
+# a stand-in Interspect library and stats that crossed all the old thresholds.
+SPY_LIB="$TEST_DIR/lib-interspect.sh"
+SPY_LOG="$TEST_DIR/interspect.calls"
+cat > "$SPY_LIB" <<SPY
+_interspect_ensure_db() { echo ensure_db >> "$SPY_LOG"; }
+_interspect_db_path() { echo "$TEST_DIR/spy.db"; }
+_interspect_insert_evidence() { echo insert >> "$SPY_LOG"; }
+SPY
+: > "$TEST_DIR/spy.db"
+echo '{"edit_without_read_count":5,"tools":{"Bash":{"calls":90,"errors":40,"rejections":40}}}' \
+    > "$TEST_DIR/busy-stats.json"
+# Reads one SessionEnd entry per line on stdin and runs each. Sets RAN and FAILED.
+run_session_end() {
+    local root_var="$1" entry cmd run args
+    RAN=0 FAILED=0
+    while IFS= read -r entry; do
+        RAN=$((RAN + 1))
+        cmd=$(jq -r '.command' <<< "$entry")
+        mapfile -t args < <(jq -r --arg root "$PLUGIN_ROOT" --arg var "\${$root_var}" \
+            '.args // [] | .[] | split($var) | join($root)' <<< "$entry")
+        if [[ ${#args[@]} -gt 0 ]]; then run=("$cmd" "${args[@]}"); else run=(bash -c "$cmd"); fi
+        echo '{"hook_event_name":"SessionEnd","session_id":"no-bridge"}' \
+            | env "$root_var=$PLUGIN_ROOT" INTERSPECT_LIB="$SPY_LIB" \
+              TOOL_TIME_STATS_FILE="$TEST_DIR/busy-stats.json" \
+              "${run[@]}" >/dev/null 2>&1 || FAILED=$((FAILED + 1))
+    done
+}
+
+echo 1 > "$DATA_DIR/.seq-no-bridge"
+run_session_end CLAUDE_PLUGIN_ROOT < <(jq -c '.hooks.SessionEnd[].hooks[]' "$HOOKS_JSON")
+assert_eq "Claude: one SessionEnd command registered" "$RAN" "1"
+assert_eq "Claude: SessionEnd command succeeds" "$FAILED" "0"
+assert_no_file "Claude: SessionEnd command really ran hook.sh" "$DATA_DIR/.seq-no-bridge"
+assert_no_file "Claude: no SessionEnd command calls Interspect" "$SPY_LOG"
+
+# Only the Interspect call is checked here, not whether Kimi's command succeeds.
+run_session_end KIMI_PLUGIN_ROOT \
+    < <(jq -c '.hooks[] | select(.event == "SessionEnd")' "$PLUGIN_ROOT/kimi.plugin.json")
+assert_eq "Kimi: one SessionEnd command registered" "$RAN" "1"
+assert_no_file "Kimi: no SessionEnd command calls Interspect" "$SPY_LOG"
+
+for manifest in hooks/hooks.json kimi.plugin.json; do
+    REFS=$(grep -ci 'interspect' "$PLUGIN_ROOT/$manifest" || true)
+    assert_eq "$manifest does not mention Interspect" "$REFS" "0"
+done
 
 echo ""
 echo "─────────────────────────"
