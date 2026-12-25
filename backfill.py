@@ -3,7 +3,9 @@
 
 Parses Claude Code, Codex CLI, and OpenClaw transcripts and appends unified
 events to ~/.claude/tool-time/events.jsonl. Safe to re-run — deduplicates by
-event ID.
+event ID (streaming existing IDs from events.jsonl, plus completed gzip
+archives on full-history runs; with --days, skips events older than
+ACTIVE_DAYS so already-archived history is never re-appended).
 
 This is the ONLY path that puts error-observable events (`event: "ToolUse"`)
 into events.jsonl. Transcripts carry an explicit `is_error` flag per
@@ -25,6 +27,7 @@ try:
 except ImportError:  # non-POSIX
     fcntl = None  # type: ignore[assignment]
 
+from event_log import ACTIVE_DAYS, iter_event_lines
 from parsers import (
     find_claude_code_sessions,
     find_codex_sessions,
@@ -85,24 +88,48 @@ def acquire_rotate_lock(timeout: float | None = None) -> int | None:
             time.sleep(0.25)
 
 
-def load_existing_ids() -> set[str]:
-    """Load event IDs already in events.jsonl to avoid duplicates.
+def _parse_event_ts(ts_raw: object) -> datetime | None:
+    """Parse an event timestamp (ISO string or numeric ms) to aware UTC."""
+    try:
+        if isinstance(ts_raw, (int, float)):
+            return datetime.fromtimestamp(ts_raw / 1000, tz=timezone.utc)
+        if isinstance(ts_raw, str) and ts_raw:
+            ts = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+            return ts.replace(tzinfo=timezone.utc) if ts.tzinfo is None else ts
+    except (ValueError, OSError, OverflowError):
+        pass
+    return None
+
+
+def load_existing_ids(
+    *,
+    include_archives: bool = True,
+    since: datetime | None = None,
+) -> set[str]:
+    """Stream existing ToolUse event IDs to avoid duplicates.
 
     Only ids this module could have written are worth holding: hook ids live
     in a different namespace (`<uuid>-<int>` vs this module's `<uuid>-t<int>`)
-    and can never collide, so keeping them would just inflate the set.
+    and can never collide, so skipping non-ToolUse lines avoids both JSON
+    parsing and set bloat.
+
+    With `include_archives=True` (full-history backfill), completed gzip
+    archives are streamed as well so rotated events are never duplicated.
     """
-    if not EVENTS_FILE.exists():
-        return set()
-    ids = set()
-    for line in EVENTS_FILE.read_text(errors="replace").splitlines():
-        if not line.strip():
+    ids: set[str] = set()
+    for line in iter_event_lines(
+        EVENTS_FILE.parent,
+        since=since,
+        include_archives=include_archives,
+        events_file=EVENTS_FILE,
+    ):
+        if not line or ('"ToolUse"' not in line and "\\u" not in line):
             continue
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if event.get("event") != "ToolUse":
+        if not isinstance(event, dict) or event.get("event") != "ToolUse":
             continue
         eid = event.get("id")
         if isinstance(eid, str):
@@ -160,13 +187,26 @@ def main() -> None:
     # The lock must cover load_existing_ids() as well as the appends. A
     # rotation landing between the two would archive ids we still hold,
     # and we would skip those events as duplicates against a file that no
-    # longer contains them.
+    # longer contains them. Parsing stays inside the lock so events stream
+    # directly to disk in bounded memory rather than buffering full history.
     try:
         lock_fd = acquire_rotate_lock()
     except RotationBusy as e:
         print(f"backfill skipped: {e}", file=sys.stderr)
         return
-    existing_ids = load_existing_ids()
+
+    # With --days, skip events older than ACTIVE_DAYS so long-running
+    # transcripts whose old events were already archived are never re-appended.
+    # Without --days (full history), load existing IDs from archives too.
+    min_ts: datetime | None = None
+    if args.days is not None:
+        min_ts = datetime.now(timezone.utc) - timedelta(days=ACTIVE_DAYS)
+        existing_ids = load_existing_ids(
+            include_archives=False,
+            since=min_ts - timedelta(hours=1),
+        )
+    else:
+        existing_ids = load_existing_ids(include_archives=True)
 
     # O_APPEND + one write() per line. hooks/hook.sh appends to this same file
     # concurrently; a buffered multi-line flush can interleave with its writes
@@ -178,6 +218,11 @@ def main() -> None:
             for path in paths:
                 try:
                     for event in parse(path):
+                        if min_ts is not None:
+                            ev_ts = _parse_event_ts(event.get("ts"))
+                            if ev_ts is not None and ev_ts < min_ts:
+                                skipped += 1
+                                continue
                         eid = str(event.get("id") or "")
                         if eid and eid in existing_ids:
                             skipped += 1

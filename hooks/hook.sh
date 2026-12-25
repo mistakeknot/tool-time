@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # tool-time event logger
 # Reads hook JSON from stdin, appends one JSONL line to events.jsonl
-# On SessionStart, emits the maintenance digest (if fresh) as session context
-# On SessionEnd, refreshes stats, always runs maintenance, uploads on success
+# On SessionStart, emits the maintenance digest (if fresh) or a stale-maintenance
+# warning as session context
+# On SessionEnd, detaches one background maintenance pipeline and returns fast
 set -uo pipefail
 trap 'exit 0' ERR
 
@@ -17,61 +18,72 @@ INPUT=$(cat)
 
 EVENT_NAME=$(echo "$INPUT" | jq -r '.hook_event_name // ""')
 
-# SessionEnd has no tool to log — handle it specially: refresh stats, run
-# maintenance (orphan seq GC + digest refresh), queue the upload, then exit
-# before the per-tool JSONL write below. Without this branch, SessionEnd would
-# either be dropped (pre-sylveste-63ha bug) or pollute events.jsonl with
-# empty-tool entries.
+# SessionEnd has no tool to log — handle it specially: detach ONE background
+# pipeline (new session via python3 start_new_session=True so it survives both
+# fast hook return and a hook-timeout process-group kill, on macOS and Linux),
+# remove this session's seq file in the foreground, and exit immediately before
+# the per-tool JSONL write below.
+#
+# The background pipeline runs steps sequentially in one job:
+#   1. summarize.py (inherits our cwd for project-scoped 7-day stats)
+#   2. upload.py (only if summarize.py succeeded)
+#   3. .seq-* orphan GC (>7d)
+#   4. maintain.py (ALWAYS — owns rotation and digest tripwires)
+#   5. backfill.py --days 2 --quiet (rate-limited to once per 6h; supplies
+#      error-observable `event:"ToolUse"` records from transcripts)
+#   6. edit_stats.py --days 7 (rate-limited to once per 24h)
+# A failure in any step must not stop later steps. Paths are passed as argv,
+# never interpolated into a shell command string.
 if [ "$EVENT_NAME" = "SessionEnd" ]; then
+  python3 -c '
+import subprocess, sys
+subprocess.Popen(
+    sys.argv[1:],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    start_new_session=True,
+)
+' bash -c '
+    plugin_root="$1"
+    data_dir="$2"
+    if python3 "$plugin_root/summarize.py"; then
+      python3 "$plugin_root/upload.py" || true
+    fi
+    find "$data_dir" -maxdepth 1 -name ".seq-*" -mtime +7 -delete || true
+    python3 "$plugin_root/maintain.py" || true
+    backfill_stamp="$data_dir/.backfill-last"
+    if [ ! -f "$backfill_stamp" ] || [ -z "$(find "$backfill_stamp" -mmin -360 2>/dev/null)" ]; then
+      touch "$backfill_stamp" || true
+      python3 "$plugin_root/backfill.py" --days 2 --quiet || true
+    fi
+    edit_stats_file="$data_dir/edit_stats.json"
+    if [ ! -s "$edit_stats_file" ] || [ -z "$(find "$edit_stats_file" -mmin -1440 2>/dev/null)" ]; then
+      python3 "$plugin_root/edit_stats.py" --days 7 --out "$edit_stats_file" || true
+    fi
+  ' _ "$PLUGIN_ROOT" "$DATA_DIR" || true
   SESSION_ID=$(echo "$INPUT" | jq -r '.session_id // ""')
-  [ -n "$SESSION_ID" ] && rm -f "$DATA_DIR/.seq-${SESSION_ID}"
-  # Land transcript-derived events BEFORE summarize.py reads them. This is
-  # the only path that supplies error-observable events (`event:"ToolUse"`);
-  # without it every error count in stats.json is None, because the hook
-  # cannot see a failure (see the note above the jq filter below).
-  #
-  # Backgrounded and rate-limited to once every 6h: a 2-day parse takes ~5s
-  # over ~450 transcripts, too slow to sit in the SessionEnd path. The cost
-  # of backgrounding is that the session just ended may not be parsed until
-  # the next run — immaterial against a 7-day stats window, and never a
-  # double count, because summarize.py drops hook events only for sessions
-  # a transcript actually covers.
-  BACKFILL_STAMP="$DATA_DIR/.backfill-last"
-  if [ ! -f "$BACKFILL_STAMP" ] || [ -z "$(find "$BACKFILL_STAMP" -mmin -360 2>/dev/null)" ]; then
-    touch "$BACKFILL_STAMP"
-    python3 "$PLUGIN_ROOT/backfill.py" --days 2 --quiet </dev/null >/dev/null 2>&1 &
+  if [ -n "$SESSION_ID" ]; then
+    rm -f "$DATA_DIR/.seq-${SESSION_ID}"
   fi
-  # Only the community upload is gated on a successful stats refresh
-  if python3 "$PLUGIN_ROOT/summarize.py" 2>/dev/null; then
-    python3 "$PLUGIN_ROOT/upload.py" </dev/null >/dev/null 2>&1 &
-  fi
-  # Refresh the edit diagnostic at most once a day, in the background. It
-  # scans session transcripts (~5s over a 7d window), which is the only
-  # source that can observe tool failures at all — the hook path cannot, so
-  # without this there is no error signal to report. Backgrounded and
-  # staleness-gated so it never eats the SessionEnd hook timeout.
-  EDIT_STATS_FILE="$DATA_DIR/edit_stats.json"
-  if [ ! -s "$EDIT_STATS_FILE" ] || [ -z "$(find "$EDIT_STATS_FILE" -mmin -1440 2>/dev/null)" ]; then
-    python3 "$PLUGIN_ROOT/edit_stats.py" --days 7 --out "$EDIT_STATS_FILE" \
-      </dev/null >/dev/null 2>&1 &
-  fi
-  # Maintenance runs UNCONDITIONALLY: maintain.py owns the digest tripwire
-  # that reports a broken pipeline, so gating it on summarize.py success would
-  # silence the very failure it exists to surface.
-  # GC seq files orphaned by sessions that never fired SessionEnd
-  find "$DATA_DIR" -maxdepth 1 -name '.seq-*' -mtime +7 -delete 2>/dev/null || true
-  # Refresh digest.txt (served back by the SessionStart branch below)
-  python3 "$PLUGIN_ROOT/maintain.py" 2>/dev/null || true
   exit 0
 fi
 
 # SessionStart has no tool to log either — instead, surface the maintenance
 # digest as session context (SessionStart hook stdout is attached to the new
-# session). Only a fresh (<48h), non-empty digest is worth attaching.
+# session). Print a fresh (<48h), non-empty digest unchanged; if events.jsonl
+# was modified within 24h while digest.txt is missing (>1 MB log, avoiding
+# fresh-install noise) or >48h old, warn that maintenance has not run.
 if [ "$EVENT_NAME" = "SessionStart" ]; then
   DIGEST_FILE="$DATA_DIR/digest.txt"
-  if [ -s "$DIGEST_FILE" ] && [ -n "$(find "$DIGEST_FILE" -mmin -2880 2>/dev/null)" ]; then
-    cat "$DIGEST_FILE"
+  if [ -f "$DIGEST_FILE" ] && [ -n "$(find "$DIGEST_FILE" -mmin -2880 2>/dev/null)" ]; then
+    if [ -s "$DIGEST_FILE" ]; then
+      cat "$DIGEST_FILE"
+    fi
+  elif [ -f "$EVENTS_FILE" ] && [ -n "$(find "$EVENTS_FILE" -mmin -1440 2>/dev/null)" ]; then
+    if [ -f "$DIGEST_FILE" ] || [ -n "$(find "$EVENTS_FILE" -size +1048576c 2>/dev/null)" ]; then
+      echo "tool-time: maintenance has not run recently — run /tool-time to investigate"
+    fi
   fi
   exit 0
 fi

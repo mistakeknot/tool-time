@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """tool-time deep analytics engine.
 
-Reads all events from ~/.claude/tool-time/events.jsonl and produces
-a rich analysis.json with session classification, tool chains, trends,
-time patterns, and source comparison. Runs on-demand (not on every
-SessionEnd like summarize.py).
+Streams events from completed gzip archives and ~/.claude/tool-time/events.jsonl
+(via event_log.py) and produces a rich analysis.json with session classification,
+tool chains, trends, time patterns, and source comparison. Runs on-demand (not on
+every SessionEnd like summarize.py).
 
 Design doc: docs/plans/2026-02-14-deep-analytics-engine-design.md
 """
@@ -18,6 +18,8 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+from event_log import iter_event_lines
 
 DATA_DIR = Path.home() / ".claude" / "tool-time"
 EVENTS_FILE = DATA_DIR / "events.jsonl"
@@ -158,21 +160,24 @@ def load_all_events(
     project: str | None = None,
     source: str | None = None,
 ) -> list[dict]:
-    """Load events from events.jsonl with optional filters.
+    """Stream events from completed archives and events.jsonl with optional filters.
 
     All timestamps are normalized to timezone-aware UTC datetime objects
     stored as event["_ts"] for internal use.
     """
-    if not EVENTS_FILE.exists():
-        return []
-
     events: list[dict] = []
-    for line in EVENTS_FILE.read_text().splitlines():
+    for line in iter_event_lines(
+        EVENTS_FILE.parent,
+        since=since,
+        events_file=EVENTS_FILE,
+    ):
         if not line.strip():
             continue
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
             continue
 
         # Must have an id

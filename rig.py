@@ -21,6 +21,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from event_log import archive_files, iter_event_lines
+
 WINDOW_DAYS = [30, 90]
 
 # Launcher/interpreter tokens too generic to identify a server process
@@ -72,7 +74,8 @@ def collect_usage(
     now: datetime,
     warnings: list[str],
 ) -> tuple[dict[str, dict[str, Any]], list[str], int]:
-    """Scan events.jsonl for MCP server usage and skill invocations.
+    """Stream completed archives and events.jsonl for MCP server usage and
+    skill invocations.
 
     Returns (usage, skill_events_30d, events_scanned) where usage maps
     the source-qualified server identity (e.g. "plugin:interknow/qmd",
@@ -84,24 +87,30 @@ def collect_usage(
     usage: dict[str, dict[str, Any]] = {}
     skill_events_30d: list[str] = []
     events_scanned = 0
-    if not events_file.exists():
+    archives = archive_files(events_file.parent)
+    if not events_file.exists() and not archives:
         warnings.append(f"events file not found: {events_file}")
         return usage, skill_events_30d, events_scanned
-    try:
-        lines = events_file.read_text().splitlines()
-    except OSError as e:
-        warnings.append(f"events file unreadable: {e}")
-        return usage, skill_events_30d, events_scanned
+
+    def _on_error(path: Path, exc: Exception) -> None:
+        if path == events_file:
+            warnings.append(f"events file unreadable: {exc}")
 
     cutoff_30 = now - timedelta(days=30)
     cutoff_90 = now - timedelta(days=90)
-    for line in lines:
+    for line in iter_event_lines(
+        events_file.parent,
+        events_file=events_file,
+        on_error=_on_error,
+    ):
         if not line.strip():
             continue
         try:
             ev = json.loads(line)
+            if not isinstance(ev, dict):
+                continue
             ts = datetime.fromisoformat(ev["ts"].replace("Z", "+00:00"))
-        except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError, AttributeError):
             continue
         events_scanned += 1
         if ev.get("event") not in ("PostToolUse", "ToolUse"):

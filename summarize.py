@@ -15,6 +15,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from event_log import is_before_cutoff_fast
+
 DATA_DIR = Path.home() / ".claude" / "tool-time"
 EVENTS_FILE = DATA_DIR / "events.jsonl"
 STATS_FILE = DATA_DIR / "stats.json"
@@ -86,24 +88,57 @@ def load_events(
     days: int = LOOKBACK_DAYS,
     project: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Load recent events, optionally filtered by project path."""
+    """Stream recent events from events.jsonl, optionally filtered by project.
+
+    Skips lines before the cutoff and lines that cannot match `project` cheaply
+    before JSON parsing, matching both raw UTF-8 (jq) and \\u-escaped (Python)
+    representations and falling back to full parsing for unusual JSON escapes.
+    Exact project and timestamp checks still run after parsing.
+    """
     if not EVENTS_FILE.exists():
         return []
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    cutoff_sec = cutoff.strftime("%Y-%m-%dT%H:%M:%S").encode("ascii")
+
+    needle_utf8: bytes | None = None
+    needle_ascii: bytes | None = None
+    if project:
+        needle_utf8 = json.dumps(project, ensure_ascii=False).encode("utf-8")
+        encoded_ascii = json.dumps(project, ensure_ascii=True).encode("ascii")
+        if encoded_ascii != needle_utf8:
+            needle_ascii = encoded_ascii
+
     events: list[dict[str, Any]] = []
-    for line in EVENTS_FILE.read_text().splitlines():
-        if not line.strip():
-            continue
-        try:
-            ev = json.loads(line)
-            # Filter by project after parse (correctness over micro-optimization)
-            if project and ev.get("project") != project:
+    with open(EVENTS_FILE, "rb") as f:
+        for raw_line in f:
+            if not raw_line or raw_line.isspace():
                 continue
-            ts = datetime.fromisoformat(ev["ts"].replace("Z", "+00:00"))
-            if ts >= cutoff:
-                events.append(ev)
-        except (json.JSONDecodeError, KeyError):
-            continue
+            if is_before_cutoff_fast(raw_line, cutoff_sec):
+                continue
+            if needle_utf8 is not None and needle_utf8 not in raw_line:
+                if needle_ascii is None or needle_ascii not in raw_line:
+                    # Fall back to full parse for unusual escapes (\/, uppercase \u, etc.)
+                    if b"\\u" not in raw_line and b"\\/" not in raw_line:
+                        continue
+            try:
+                ev = json.loads(raw_line)
+                if not isinstance(ev, dict):
+                    continue
+                # Exact filter after parse (pre-filter above is strictly a superset)
+                if project and ev.get("project") != project:
+                    continue
+                ts = datetime.fromisoformat(ev["ts"].replace("Z", "+00:00"))
+                if ts >= cutoff:
+                    events.append(ev)
+            except (
+                json.JSONDecodeError,
+                KeyError,
+                TypeError,
+                ValueError,
+                AttributeError,
+                UnicodeDecodeError,
+            ):
+                continue
     return prefer_transcript_events(events)
 
 

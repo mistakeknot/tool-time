@@ -21,10 +21,12 @@ import os
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any
+
+from event_log import ACTIVE_DAYS, is_before_cutoff_fast
 
 try:
     import fcntl
@@ -33,9 +35,17 @@ except ImportError:  # non-POSIX — rotation runs unlocked rather than crashing
 
 DATA_DIR = Path.home() / ".claude" / "tool-time"
 
-# Rotation: keep events.jsonl bounded; archive old lines rather than delete
+# Rotation: keep events.jsonl small (ACTIVE_DAYS = 10; stats need 7) and move
+# older or malformed lines into self-contained gzip archives. Never deletes an
+# archive. Rate-limited to at most once per 24h via .rotate-last.
 ROTATE_SIZE_BYTES = 50 * 1024 * 1024
-ARCHIVE_AGE_DAYS = 90
+ROTATE_INTERVAL_SECS = 24 * 3600
+ROTATE_STAMP_NAME = ".rotate-last"
+PENDING_ARCHIVE_GLOB = "events-archive-*.jsonl.gz.pending"
+_PENDING_SAMPLE_LINES = 10
+_COPY_CHUNK_BYTES = 64 * 1024
+_MAX_CATCHUP_SYNCS = 10
+_LATE_APPEND_SECS = 0.05  # how long an append may sit between open and write
 
 # Digest tripwires (surfacing heuristics only — see module docstring)
 FRESH_EVENTS_HOURS = 24
@@ -102,57 +112,180 @@ def _load_json(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def _write_atomic(
-    data_dir: Path, prefix: str, dest: Path, write_body: Callable[[BinaryIO], None]
-) -> None:
-    """mkstemp in data_dir, let write_body fill the binary file, fsync,
-    then os.replace onto dest. The temp file is unlinked on any failure
-    so an exception (e.g. ENOSPC) can't strand .events-*.tmp litter."""
-    fd, tmp_name = tempfile.mkstemp(dir=data_dir, prefix=prefix, suffix=".tmp")
+def _sanitize_utf8(raw_line: bytes) -> bytes:
+    """Ensure raw_line is valid UTF-8, replacing any invalid byte sequences."""
+    if raw_line.isascii():
+        return raw_line
     try:
-        with os.fdopen(fd, "wb") as f:
-            write_body(f)
-            f.flush()
-            os.fsync(f.fileno())  # survive power loss across the replace
-        os.replace(tmp_name, dest)
-    except BaseException:
+        raw_line.decode("utf-8")
+        return raw_line
+    except UnicodeDecodeError:
+        return raw_line.decode("utf-8", errors="replace").encode("utf-8")
+
+
+def _should_archive_line(
+    raw_line: bytes, cutoff: datetime, cutoff_sec: bytes
+) -> bool:
+    """Decide whether a single complete line should be archived.
+
+    Fast-path avoids full JSON parsing for lines whose UTC `"ts"` is strictly
+    before `cutoff_sec` (whether valid or malformed, both archive). Lines at
+    or after `cutoff_sec` — or without an unambiguous fast-path timestamp —
+    are fully parsed so a malformed line with a recent fast-path timestamp is
+    still archived, never kept and never dropped.
+    """
+    if is_before_cutoff_fast(raw_line, cutoff_sec):
+        return True
+    try:
+        ev = json.loads(raw_line.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return True
+    if not isinstance(ev, dict):
+        return True
+    ts = _parse_iso(ev.get("ts"))
+    return ts is None or ts < cutoff
+
+
+def _rotate_stamp_is_fresh(data_dir: Path) -> bool:
+    """True when .rotate-last exists and is newer than ROTATE_INTERVAL_SECS."""
+    if ROTATE_INTERVAL_SECS <= 0:
+        return False
+    stamp = data_dir / ROTATE_STAMP_NAME
+    try:
+        age = time.time() - stamp.stat().st_mtime
+    except OSError:
+        return False
+    return age < ROTATE_INTERVAL_SECS
+
+
+def _touch_rotate_stamp(data_dir: Path) -> None:
+    """Record completion of a rotation pass in .rotate-last."""
+    stamp = data_dir / ROTATE_STAMP_NAME
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    stamp.write_text(now_iso + "\n")
+
+
+def _next_archive_paths(data_dir: Path, stamp: str) -> tuple[Path, Path]:
+    """Pick a collision-free (final, pending) archive pair for `stamp`."""
+    archive_file = data_dir / f"events-archive-{stamp}.jsonl.gz"
+    pending_file = data_dir / f"{archive_file.name}.pending"
+    n = 1
+    while archive_file.exists() or pending_file.exists():
+        archive_file = data_dir / f"events-archive-{stamp}-{n}.jsonl.gz"
+        pending_file = data_dir / f"{archive_file.name}.pending"
+        n += 1
+    return archive_file, pending_file
+
+
+def _promote_pending(data_dir: Path, pending: Path) -> None:
+    """Rename a completed .pending archive to its final .jsonl.gz name."""
+    base_name = pending.name[: -len(".pending")]
+    dest = data_dir / base_name
+    if dest.exists():
+        stem = base_name[: -len(".jsonl.gz")]
+        n = 1
+        while True:
+            cand = data_dir / f"{stem}-{n}.jsonl.gz"
+            if not cand.exists():
+                dest = cand
+                break
+            n += 1
+    os.replace(pending, dest)
+
+
+def _reconcile_pending_archives(data_dir: Path, events_file: Path) -> None:
+    """Resolve any leftover events-archive-*.jsonl.gz.pending files (lock held).
+
+    A kill after writing .pending and before replacing events.jsonl leaves the
+    archived lines still present in events.jsonl -> discard .pending.
+    A kill after replacing events.jsonl and before promoting .pending leaves
+    those lines absent from events.jsonl -> promote .pending to its final name.
+    """
+    pendings = sorted(data_dir.glob(PENDING_ARCHIVE_GLOB))
+    if not pendings:
+        return
+
+    for pending in pendings:
+        sample: set[bytes] = set()
         try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+            with gzip.open(pending, "rb") as gz:
+                for raw_line in gz:
+                    sample.add(raw_line.rstrip(b"\r\n"))
+                    if len(sample) >= _PENDING_SAMPLE_LINES:
+                        break
+        except (OSError, EOFError, zlib.error):
+            continue  # may be the only copy of its lines: never delete it
+
+        if not sample:
+            try:
+                pending.unlink()
+            except OSError:
+                pass
+            continue
+
+        remaining = set(sample)
+        if events_file.exists():
+            try:
+                with open(events_file, "rb") as f:
+                    for raw_line in f:
+                        norm = _sanitize_utf8(raw_line).rstrip(b"\r\n")
+                        if norm in remaining:
+                            remaining.discard(norm)
+                            if not remaining:
+                                break
+            except OSError:
+                continue  # leave pending intact for a future retry
+
+        if not remaining:
+            # Active file still holds these lines -> kill happened before replace.
+            try:
+                pending.unlink()
+            except OSError:
+                pass
+        else:
+            # Active file no longer holds these lines -> kill happened after replace.
+            _promote_pending(data_dir, pending)
 
 
 def rotate_events(data_dir: Path) -> None:
-    """Rotate events.jsonl once it exceeds ROTATE_SIZE_BYTES.
+    """Stream-rotate events.jsonl once it exceeds ROTATE_SIZE_BYTES.
 
-    Lines older than ARCHIVE_AGE_DAYS go to a fresh, self-contained
-    events-archive-<UTC stamp>.jsonl.gz (written via temp file +
-    os.replace, so a crash never corrupts an existing archive and every
-    archive stays independently readable); the remaining lines are
-    rewritten atomically the same way. Malformed lines — including any
-    produced by invalid UTF-8 bytes, which are decoded with
-    errors='replace' — count as old: they are archived, never dropped.
+    Lines older than ACTIVE_DAYS (10; stats need 7) and malformed lines —
+    including invalid UTF-8 sequences, sanitized with errors='replace' — move
+    to a fresh, self-contained events-archive-<UTC stamp>.jsonl.gz. Runs at
+    most once per 24h via .rotate-last (written only after a rotation pass
+    completes) and never deletes an archive.
 
-    If nothing is old yet, we return WITHOUT rewriting: the file simply
-    stays oversized until lines age past ARCHIVE_AGE_DAYS. That is
-    deliberate — rewriting an identical file would re-run the loss race
-    below on every SessionEnd for no benefit.
+    Streaming & crash safety: lines are streamed in binary with constant
+    memory. The archive is written via temp file + fsync + os.replace to a
+    `.pending` name, then events.jsonl is replaced, then `.pending` is
+    renamed to its final name. On any later locked run, leftover `.pending`
+    archives are promoted if events.jsonl no longer holds their lines or
+    discarded if it still does (even if events.jsonl is now below
+    ROTATE_SIZE_BYTES).
 
-    Concurrency: a non-blocking flock on .rotate.lock ensures only one
-    session rotates at a time (a second concurrent SessionEnd skips
-    silently). The lock does NOT cover appenders, though: hook.sh keeps
-    appending to events.jsonl while we read-filter-replace, so any line
-    appended between our read and our os.replace is lost. On a >50 MB
-    file that window is real — hundreds of milliseconds — and it recurs
-    on every rotation that archives lines. We accept that bounded loss
-    rather than serialize every append through a lock.
+    If nothing is old yet, we return WITHOUT creating temp files or rewriting
+    events.jsonl (and still record .rotate-last so an all-recent >50 MB log is
+    not rescanned on every SessionEnd).
+
+    Concurrency: a non-blocking flock on .rotate.lock coordinates with other
+    maintain.py runs and backfill.py (if the lock is busy, we skip silently
+    without writing .rotate-last so the next SessionEnd retries). hook.sh
+    appends without the lock; after filtering up to the initial file size and
+    flushing/fsyncing both outputs, a catch-up loop copies anything appended
+    since, and lines that reach the old file just after os.replace are carried
+    over too. Only an append that stalls for more than _LATE_APPEND_SECS
+    between opening and writing the file can still be lost.
     """
     events_file = data_dir / "events.jsonl"
-    if not events_file.exists():
-        return
-    if events_file.stat().st_size <= ROTATE_SIZE_BYTES:
-        return
+    has_pending = any(data_dir.glob(PENDING_ARCHIVE_GLOB))
+    if not has_pending:
+        if not events_file.exists():
+            return
+        if events_file.stat().st_size <= ROTATE_SIZE_BYTES:
+            return
+        if _rotate_stamp_is_fresh(data_dir):
+            return
 
     if fcntl is None:
         _rotate_locked(data_dir, events_file)
@@ -162,49 +295,162 @@ def rotate_events(data_dir: Path) -> None:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            return  # another session is rotating right now — skip silently
+            return  # another session or backfill holds the lock — skip silently
         _rotate_locked(data_dir, events_file)
     finally:
         os.close(lock_fd)  # releases the flock
 
 
+def _copy_range(src_f: Any, dst_f: Any, end_offset: int) -> None:
+    """Copy bytes [0, end_offset) from src_f into dst_f in fixed chunks."""
+    if end_offset <= 0:
+        return
+    saved = src_f.tell()
+    src_f.seek(0)
+    remaining = end_offset
+    while remaining > 0:
+        chunk = src_f.read(min(_COPY_CHUNK_BYTES, remaining))
+        if not chunk:
+            break
+        dst_f.write(chunk)
+        remaining -= len(chunk)
+    src_f.seek(saved)
+
+
 def _rotate_locked(data_dir: Path, events_file: Path) -> None:
-    """The read-filter-replace body of rotate_events (lock held)."""
-    cutoff = datetime.now(timezone.utc) - timedelta(days=ARCHIVE_AGE_DAYS)
-    keep: list[str] = []
-    old: list[str] = []
-    # errors='replace': one invalid byte must not disable rotation forever;
-    # the mangled line fails JSON parsing and is archived as old.
-    for line in events_file.read_text(errors="replace").splitlines():
-        ts = _line_ts(line)
-        if ts is None or ts < cutoff:
-            old.append(line)
-        else:
-            keep.append(line)
+    """The streaming filter-catchup-replace body of rotate_events (lock held)."""
+    _reconcile_pending_archives(data_dir, events_file)
 
-    if not old:
-        return  # nothing to archive — leave the file untouched (see docstring)
+    if not events_file.exists():
+        return
+    if events_file.stat().st_size <= ROTATE_SIZE_BYTES:
+        return
+    if _rotate_stamp_is_fresh(data_dir):
+        return
 
-    # Archive first: if we crash before the events replace, events.jsonl is
-    # intact (worst case a re-run re-archives the same old lines into a new
-    # archive file).
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    archive_file = data_dir / f"events-archive-{stamp}.jsonl.gz"
-    n = 1
-    while archive_file.exists():
-        archive_file = data_dir / f"events-archive-{stamp}-{n}.jsonl.gz"
-        n += 1
+    cutoff = datetime.now(timezone.utc) - timedelta(days=ACTIVE_DAYS)
+    cutoff_sec = cutoff.strftime("%Y-%m-%dT%H:%M:%S").encode("ascii")
 
-    def write_archive(f: BinaryIO) -> None:
-        with gzip.open(f, "wt") as gz:
-            gz.write("\n".join(old) + "\n")
+    archive_tmp_path: str | None = None
+    keep_tmp_path: str | None = None
+    archive_raw_f = None
+    archive_gz = None
+    keep_f = None
 
-    def write_keep(f: BinaryIO) -> None:
-        if keep:
-            f.write(("\n".join(keep) + "\n").encode())
+    try:
+        with open(events_file, "rb") as src_f:
+            initial_size = os.fstat(src_f.fileno()).st_size
 
-    _write_atomic(data_dir, ".events-archive-", archive_file, write_archive)
-    _write_atomic(data_dir, ".events-", events_file, write_keep)
+            while True:
+                line_start = src_f.tell()
+                if line_start >= initial_size:
+                    break
+                raw_line = src_f.readline()
+                if not raw_line:
+                    break
+                if not raw_line.endswith(b"\n"):
+                    # Partial last line (mid-append or missing trailing newline).
+                    # Leave it at line_start for the catch-up pass if we rotate.
+                    src_f.seek(line_start)
+                    break
+
+                if _should_archive_line(raw_line, cutoff, cutoff_sec):
+                    if archive_gz is None:
+                        # Lazily allocate temp files only once an old line is seen.
+                        a_fd, archive_tmp_path = tempfile.mkstemp(
+                            dir=data_dir, prefix=".events-archive-", suffix=".tmp"
+                        )
+                        archive_raw_f = os.fdopen(a_fd, "wb")
+                        archive_gz = gzip.GzipFile(fileobj=archive_raw_f, mode="wb")
+
+                        k_fd, keep_tmp_path = tempfile.mkstemp(
+                            dir=data_dir, prefix=".events-", suffix=".tmp"
+                        )
+                        keep_f = os.fdopen(k_fd, "wb")
+                        _copy_range(src_f, keep_f, line_start)
+
+                    archive_gz.write(_sanitize_utf8(raw_line))
+                elif keep_f is not None:
+                    keep_f.write(raw_line)
+
+            if archive_gz is None:
+                # Nothing to archive — leave events.jsonl untouched (see docstring).
+                _touch_rotate_stamp(data_dir)
+                return
+
+            # 1. Finalize archive temp file -> fsync -> atomic move to .pending.
+            archive_gz.close()
+            archive_gz = None
+            archive_raw_f.flush()
+            os.fsync(archive_raw_f.fileno())
+            archive_raw_f.close()
+            archive_raw_f = None
+
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            archive_file, archive_pending = _next_archive_paths(data_dir, stamp)
+            os.replace(archive_tmp_path, archive_pending)
+            archive_tmp_path = None
+
+            # 2. Flush + fsync bulk kept lines BEFORE the catch-up loop so the
+            # final window before os.replace is only the tiny delta (ms).
+            keep_f.flush()
+            os.fsync(keep_f.fileno())
+            synced_to = keep_f.tell()
+
+            # 3. Copy whatever hook.sh appended meanwhile. Sync before the next
+            # check, never after the last one: an fsync can take a while on a
+            # busy disk, and lines appended during it would be lost.
+            tail = b"\n"
+            syncs = 0
+            while True:
+                chunk = src_f.read(_COPY_CHUNK_BYTES)
+                if chunk:
+                    keep_f.write(chunk)
+                    tail = chunk[-1:]
+                    continue
+                if tail != b"\n":
+                    # Append still in flight, or a file with no final newline.
+                    time.sleep(_LATE_APPEND_SECS)
+                    rest = src_f.read()
+                    keep_f.write(rest if rest.endswith(b"\n") else rest + b"\n")
+                    tail = b"\n"
+                    continue
+                if keep_f.tell() == synced_to or syncs >= _MAX_CATCHUP_SYNCS:
+                    break
+                keep_f.flush()
+                os.fsync(keep_f.fileno())
+                synced_to = keep_f.tell()
+                syncs += 1
+            keep_f.close()
+            keep_f = None
+
+            # 4. Atomically replace events.jsonl, then promote .pending -> final.
+            os.replace(keep_tmp_path, events_file)
+            keep_tmp_path = None
+            os.replace(archive_pending, archive_file)
+
+            # 5. An append that opened the old file before the replace may have
+            # landed there since: carry it over.
+            time.sleep(_LATE_APPEND_SECS)
+            late = src_f.read()
+            if late:
+                with open(events_file, "ab") as f:
+                    f.write(late if late.endswith(b"\n") else late + b"\n")
+            _touch_rotate_stamp(data_dir)
+    except BaseException:
+        for handle in (archive_gz, archive_raw_f, keep_f):
+            if handle is not None:
+                try:
+                    handle.close()
+                except Exception:
+                    pass
+        for tmp_path in (archive_tmp_path, keep_tmp_path):
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+        raise
 
 
 def has_fresh_events(data_dir: Path, hours: int = FRESH_EVENTS_HOURS) -> bool:
@@ -398,18 +644,21 @@ def gc_seq_files(data_dir: Path) -> None:
 
 
 def gc_tmp_files(data_dir: Path) -> None:
-    """Delete orphaned .events-*.tmp rotation files older than TMP_GC_DAYS.
+    """Delete orphaned .events-*.tmp and .stats-*.tmp temp files older than
+    TMP_GC_DAYS.
 
-    rotate_events unlinks its temp file on failure, but a hard kill (or
-    power loss) between mkstemp and os.replace can still strand one.
+    rotate_events and summarize unlink their temp files on Python errors, but
+    a hard kill (or power loss) between mkstemp and os.replace can strand one.
+    Never touches events-archive-*.jsonl.gz.pending files.
     """
     cutoff = time.time() - TMP_GC_DAYS * 86400
-    for path in data_dir.glob(".events-*.tmp"):
-        try:
-            if path.stat().st_mtime < cutoff:
-                path.unlink()
-        except OSError:
-            continue
+    for pattern in (".events-*.tmp", ".stats-*.tmp"):
+        for path in data_dir.glob(pattern):
+            try:
+                if path.stat().st_mtime < cutoff:
+                    path.unlink()
+            except OSError:
+                continue
 
 
 def main() -> None:

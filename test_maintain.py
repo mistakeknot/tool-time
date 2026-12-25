@@ -126,6 +126,7 @@ class TestRotation:
         # One self-contained gzip per rotation: a crash appending to a
         # shared archive can't corrupt earlier rotations.
         monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
+        monkeypatch.setattr(maintain, "ROTATE_INTERVAL_SECS", 0)
         events = tmp_path / "events.jsonl"
         first = _make_line(days_ago=100, seq=1)
         second = _make_line(days_ago=95, seq=2)
@@ -174,24 +175,29 @@ class TestRotation:
         assert "not utf-8" in archived[0]
 
     def test_lock_skip(self, tmp_path, monkeypatch):
-        # A concurrent rotation holds .rotate.lock — we skip silently.
+        # A concurrent rotation or backfill holds .rotate.lock — we skip
+        # silently, leave .rotate-last unwritten, and main() still writes digest.txt.
         monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
+        monkeypatch.setattr(maintain, "DATA_DIR", tmp_path)
         content = _make_line(days_ago=100) + "\n"
         events = tmp_path / "events.jsonl"
         events.write_text(content)
         lock_fd = os.open(tmp_path / ".rotate.lock", os.O_CREAT | os.O_WRONLY)
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
-            rotate_events(tmp_path)
+            maintain.main()
         finally:
             os.close(lock_fd)
         assert events.read_text() == content  # untouched
         assert _archive_files(tmp_path) == []
+        assert not (tmp_path / ".rotate-last").exists()
+        assert (tmp_path / "digest.txt").exists()
 
     def test_rotates_after_lock_released(self, tmp_path, monkeypatch):
         # Sanity: the lock file left behind by a previous rotation does
         # not block the next one.
         monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
+        monkeypatch.setattr(maintain, "ROTATE_INTERVAL_SECS", 0)
         events = tmp_path / "events.jsonl"
         events.write_text(_make_line(days_ago=100, seq=1) + "\n")
         rotate_events(tmp_path)
@@ -233,6 +239,217 @@ class TestRotation:
         monkeypatch.setattr(maintain.os, "fsync", spy_fsync)
         rotate_events(tmp_path)
         assert len(synced) >= 2
+
+    def test_active_window_is_10_days(self, tmp_path, monkeypatch):
+        """Lines older than ACTIVE_DAYS (10) are archived; newer lines stay."""
+        monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
+        assert maintain.ACTIVE_DAYS == 10
+        old_15d = _make_line(days_ago=15, seq=1)
+        recent_5d = _make_line(days_ago=5, seq=2)
+        events = tmp_path / "events.jsonl"
+        events.write_text(old_15d + "\n" + recent_5d + "\n")
+        rotate_events(tmp_path)
+        assert events.read_text().splitlines() == [recent_5d]
+        assert _read_archive(tmp_path) == [old_15d]
+
+    def test_fast_path_ts_but_invalid_json_is_archived_not_kept(self, tmp_path, monkeypatch):
+        """A malformed line that happens to carry a recent fast-path ts
+        must still be archived — never kept as valid and never dropped."""
+        monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
+        good = _make_line(days_ago=1, seq=1)
+        bad_with_recent_ts = f'{{"ts":"{_ts_str(days_ago=0)}", broken not json'
+        bad_with_old_ts = f'{{"ts":"{_ts_str(days_ago=30)}", broken not json'
+        events = tmp_path / "events.jsonl"
+        events.write_text("\n".join([bad_with_recent_ts, good, bad_with_old_ts]) + "\n")
+        rotate_events(tmp_path)
+        assert events.read_text().splitlines() == [good]
+        assert sorted(_read_archive(tmp_path)) == sorted([bad_with_recent_ts, bad_with_old_ts])
+
+    def test_lines_appended_during_rotation_are_kept(self, tmp_path, monkeypatch):
+        """Lines appended by hook.sh while rotation is scanning/syncing
+        must be caught up into the replacement events.jsonl, not lost."""
+        monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
+        old = [_make_line(days_ago=20, seq=i) for i in range(5)]
+        recent = [_make_line(days_ago=1, seq=i) for i in range(3)]
+        appended = [
+            _make_line(days_ago=0, seq=101, tool="Bash"),
+            _make_line(days_ago=0, seq=102, tool="Edit"),
+        ]
+        events = tmp_path / "events.jsonl"
+        events.write_text("\n".join(old + recent) + "\n")
+
+        real_fsync = os.fsync
+        injected = False
+
+        def append_during_first_fsync(fd):
+            nonlocal injected
+            real_fsync(fd)
+            if not injected:
+                injected = True
+                # Simulate hook.sh appending while rotation is mid-flight
+                with open(events, "ab") as af:
+                    for line in appended:
+                        af.write((line + "\n").encode())
+
+        monkeypatch.setattr(maintain.os, "fsync", append_during_first_fsync)
+        rotate_events(tmp_path)
+        assert injected, "hook never fired"
+        kept = events.read_text().splitlines()
+        archived = _read_archive(tmp_path)
+        assert sorted(kept) == sorted(recent + appended)
+        assert sorted(archived) == sorted(old)
+
+    def test_24h_stamp_gates_repeat_rotation(self, tmp_path, monkeypatch):
+        """Rotation runs at most once per 24h via .rotate-last."""
+        monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
+        events = tmp_path / "events.jsonl"
+        first_old = _make_line(days_ago=30, seq=1)
+        events.write_text(first_old + "\n")
+        rotate_events(tmp_path)
+        stamp = tmp_path / ".rotate-last"
+        assert stamp.exists()
+        assert len(_archive_files(tmp_path)) == 1
+
+        # Second call immediately after must skip due to 24h stamp
+        second_old = _make_line(days_ago=25, seq=2)
+        events.write_text(second_old + "\n")
+        rotate_events(tmp_path)
+        assert events.read_text().splitlines() == [second_old]
+        assert len(_archive_files(tmp_path)) == 1
+
+        # Backdate .rotate-last past 24h -> rotation runs again
+        stale = time.time() - 25 * 3600
+        os.utime(stamp, (stale, stale))
+        rotate_events(tmp_path)
+        assert events.read_text().splitlines() == []
+        assert len(_archive_files(tmp_path)) == 2
+
+    def test_kill_recovery_at_every_step_preserves_multiset(self, tmp_path, monkeypatch):
+        """Simulated kill after (1) tmp written, (2) pending written, and
+        (3) events.jsonl replaced; rerunning must neither lose nor duplicate
+        any line."""
+        from collections import Counter
+
+        monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
+        old = [_make_line(days_ago=20, seq=i) for i in range(4)]
+        recent = [_make_line(days_ago=1, seq=i) for i in range(3)]
+        expected = Counter(old + recent)
+
+        # (1) Kill after tmp written (before first os.replace)
+        d1 = tmp_path / "kill_after_tmp"
+        d1.mkdir()
+        (d1 / "events.jsonl").write_text("\n".join(old + recent) + "\n")
+        real_replace = os.replace
+
+        def fail_on_replace_call(n_target: int):
+            count = 0
+
+            def _replace(src, dst):
+                nonlocal count
+                count += 1
+                if count == n_target:
+                    raise SystemExit(99)
+                return real_replace(src, dst)
+
+            return _replace
+
+        monkeypatch.setattr(maintain.os, "replace", fail_on_replace_call(1))
+        with pytest.raises(SystemExit):
+            rotate_events(d1)
+        monkeypatch.setattr(maintain.os, "replace", real_replace)
+        assert not (d1 / ".rotate-last").exists()
+        rotate_events(d1)
+        got1 = Counter((d1 / "events.jsonl").read_text().splitlines() + _read_archive(d1))
+        assert got1 == expected
+        assert list(d1.glob("*.pending")) == []
+
+        # (2) Kill after pending archive written, before events.jsonl replaced
+        d2 = tmp_path / "kill_after_pending"
+        d2.mkdir()
+        (d2 / "events.jsonl").write_text("\n".join(old + recent) + "\n")
+        monkeypatch.setattr(maintain.os, "replace", fail_on_replace_call(2))
+        with pytest.raises(SystemExit):
+            rotate_events(d2)
+        monkeypatch.setattr(maintain.os, "replace", real_replace)
+        assert len(list(d2.glob("events-archive-*.jsonl.gz.pending"))) == 1
+        assert _archive_files(d2) == []
+        assert not (d2 / ".rotate-last").exists()
+        rotate_events(d2)
+        got2 = Counter((d2 / "events.jsonl").read_text().splitlines() + _read_archive(d2))
+        assert got2 == expected
+        assert list(d2.glob("*.pending")) == []
+
+        # (3) Kill after events.jsonl replaced, before pending promoted.
+        # Note: after replace, events.jsonl is tiny — recovery MUST still
+        # promote the pending archive even below ROTATE_SIZE_BYTES.
+        d3 = tmp_path / "kill_after_events_replaced"
+        d3.mkdir()
+        (d3 / "events.jsonl").write_text("\n".join(old + recent) + "\n")
+        monkeypatch.setattr(maintain.os, "replace", fail_on_replace_call(3))
+        with pytest.raises(SystemExit):
+            rotate_events(d3)
+        monkeypatch.setattr(maintain.os, "replace", real_replace)
+        assert len(list(d3.glob("events-archive-*.jsonl.gz.pending"))) == 1
+        assert (d3 / "events.jsonl").read_text().splitlines() == recent
+        assert _archive_files(d3) == []
+        # Restore real 50MB threshold to prove pending recovery still runs
+        monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 50 * 1024 * 1024)
+        rotate_events(d3)
+        got3 = Counter((d3 / "events.jsonl").read_text().splitlines() + _read_archive(d3))
+        assert got3 == expected
+        assert list(d3.glob("*.pending")) == []
+
+    def test_appends_during_every_sync_and_after_replace_are_kept(self, tmp_path, monkeypatch):
+        """hook.sh appends without the lock: lines landing during any fsync,
+        or on the old inode just after the replace, must all survive once."""
+        monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
+        old = [_make_line(days_ago=20, seq=i) for i in range(3)]
+        recent = [_make_line(days_ago=1, seq=i) for i in range(3)]
+        events = tmp_path / "events.jsonl"
+        events.write_text("\n".join(old + recent) + "\n")
+        late: list[str] = []
+        appender = open(events, "ab", buffering=0)  # opened before the replace
+
+        def append() -> None:
+            line = _make_line(days_ago=0, seq=100 + len(late))
+            late.append(line)
+            appender.write((line + "\n").encode())
+
+        real_fsync, real_replace = os.fsync, os.replace
+
+        def fsync(fd):
+            real_fsync(fd)
+            if len(late) < 6:
+                append()
+
+        def replace(src, dst):
+            real_replace(src, dst)
+            if Path(dst) == events:
+                append()
+
+        monkeypatch.setattr(maintain.os, "fsync", fsync)
+        monkeypatch.setattr(maintain.os, "replace", replace)
+        rotate_events(tmp_path)
+        appender.close()
+        assert len(late) >= 3
+        assert sorted(events.read_text().splitlines()) == sorted(recent + late)
+        assert sorted(_read_archive(tmp_path)) == sorted(old)
+
+    def test_unterminated_last_line_stays_separate(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
+        old, last = _make_line(days_ago=20, seq=1), _make_line(days_ago=1, seq=2)
+        events = tmp_path / "events.jsonl"
+        events.write_text(old + "\n" + last)
+        rotate_events(tmp_path)
+        assert events.read_text() == last + "\n"
+
+    def test_unreadable_pending_is_never_deleted(self, tmp_path):
+        """It may be the only copy of its lines (kill after the replace)."""
+        (tmp_path / "events.jsonl").write_text(_make_line(days_ago=1) + "\n")
+        pending = tmp_path / "events-archive-20260101T000000Z.jsonl.gz.pending"
+        pending.write_bytes(b"not gzip")
+        rotate_events(tmp_path)
+        assert pending.read_bytes() == b"not gzip"
 
 
 class TestHasFreshEvents:
@@ -547,6 +764,22 @@ class TestTmpGc:
         gc_tmp_files(tmp_path)
         assert events.exists()
 
+    def test_sweeps_stale_stats_tmps_and_spares_pending_archives(self, tmp_path):
+        stale = time.time() - 2 * 86400
+        old_stats = tmp_path / ".stats-orphan123.tmp"
+        old_stats.write_text("{}")
+        os.utime(old_stats, (stale, stale))
+        fresh_stats = tmp_path / ".stats-live456.tmp"
+        fresh_stats.write_text("{}")
+        old_pending = tmp_path / "events-archive-20260101T000000Z.jsonl.gz.pending"
+        old_pending.write_bytes(b"pending")
+        os.utime(old_pending, (stale, stale))
+
+        gc_tmp_files(tmp_path)
+        assert not old_stats.exists()
+        assert fresh_stats.exists()
+        assert old_pending.exists(), "tmp GC must never delete a .pending archive"
+
     def test_empty_dir_is_noop(self, tmp_path):
         gc_tmp_files(tmp_path)
 
@@ -595,3 +828,53 @@ class TestSafety:
             capture_output=True,
         )
         assert result.returncode == 0
+
+
+class TestRotationMemoryBound:
+    """Placed last so the 60 MB streaming test runs after the light unit tests."""
+
+    def test_streaming_memory_bounded_on_60mb_file(self, tmp_path, monkeypatch):
+        """Rotation must stream in constant memory on a 60 MB events.jsonl."""
+        import tracemalloc
+
+        monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
+        events = tmp_path / "events.jsonl"
+        old_line = (_make_line(days_ago=30, seq=1) + "\n").encode()
+        recent_line = (_make_line(days_ago=1, seq=2) + "\n").encode()
+        # Generate ~60 MB: ~50 MB old, ~10 MB recent
+        target_old = 50 * 1024 * 1024
+        target_recent = 10 * 1024 * 1024
+        old_count = target_old // len(old_line)
+        recent_count = target_recent // len(recent_line)
+        with open(events, "wb") as f:
+            chunk_old = old_line * 1000
+            for _ in range(old_count // 1000):
+                f.write(chunk_old)
+            rem_old = old_count % 1000
+            if rem_old:
+                f.write(old_line * rem_old)
+            chunk_recent = recent_line * 1000
+            for _ in range(recent_count // 1000):
+                f.write(chunk_recent)
+            rem_recent = recent_count % 1000
+            if rem_recent:
+                f.write(recent_line * rem_recent)
+        assert events.stat().st_size >= 59 * 1024 * 1024
+
+        tracemalloc.start()
+        try:
+            rotate_events(tmp_path)
+            _current, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        # Peak Python allocation must stay far below the 60 MB file size
+        assert peak < 15 * 1024 * 1024, f"peak memory too high: {peak / (1024*1024):.1f} MB"
+        # Verify line counts preserved
+        kept_lines = sum(1 for _ in open(events, "rb"))
+        archives = _archive_files(tmp_path)
+        assert len(archives) == 1
+        with gzip.open(archives[0], "rb") as gz:
+            archived_lines = sum(1 for _ in gz)
+        assert kept_lines == recent_count
+        assert archived_lines == old_count

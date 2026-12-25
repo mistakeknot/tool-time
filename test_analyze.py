@@ -645,3 +645,40 @@ class TestRunAnalysis:
                 "by_source", "projects",
             }
             assert set(result.keys()) == expected_keys
+
+    def test_same_result_before_and_after_rotation(self, tmp_path, monkeypatch):
+        """analyze.py must give the identical answer before and after
+        maintain.rotate_events archives events older than ACTIVE_DAYS."""
+        import maintain
+
+        monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
+        now = datetime.now(timezone.utc)
+        events_file = tmp_path / "events.jsonl"
+        events = []
+        for i in range(1, 5):
+            events.append({
+                "v": 1, "id": f"old-sess-{i}",
+                "ts": (now - timedelta(days=30, hours=i)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "event": "PostToolUse", "tool": "Read",
+                "project": "/proj/a", "error": None, "source": "claude-code",
+            })
+        for i in range(1, 4):
+            events.append({
+                "v": 1, "id": f"new-sess-{i}",
+                "ts": (now - timedelta(days=2, hours=i)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "event": "ToolUse", "tool": "Edit", "session": "new-sess",
+                "project": "/proj/a", "error": None, "source": "claude-code",
+            })
+        events_file.write_text("\n".join(json.dumps(e) for e in events) + "\n")
+
+        since = now - timedelta(days=90)
+        with patch("analyze.EVENTS_FILE", events_file):
+            before = run_analysis(since=since, tz=timezone.utc)
+            maintain.rotate_events(tmp_path)
+            assert list(tmp_path.glob("events-archive-*.jsonl.gz")), "rotation must have archived old events"
+            after = run_analysis(since=since, tz=timezone.utc)
+
+        before.pop("generated")
+        after.pop("generated")
+        assert after == before
+        assert after["event_count"] == 7

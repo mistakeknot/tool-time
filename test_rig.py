@@ -557,3 +557,25 @@ class TestGracefulDegradation:
         # Plugin still listed (from settings), just with no cache-derived data
         assert rig["plugins"]["interknow"]["skills_shipped"] == 0
         assert any("plugin cache" in w for w in rig["meta"]["warnings"])
+
+
+class TestRotationContinuity:
+    def test_same_result_before_and_after_rotation(self, rig_env, monkeypatch, capsys):
+        """rig.py must produce the same result before and after
+        maintain.rotate_events moves >ACTIVE_DAYS events into archives."""
+        import maintain
+
+        tmp_path = rig_env
+        data_dir = tmp_path / "tool-time"
+        _write_fixture_configs(tmp_path)
+        _write_fixture_events(data_dir)
+        monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
+
+        before = _run_and_read(data_dir, capsys)
+        maintain.rotate_events(data_dir)
+        assert list(data_dir.glob("events-archive-*.jsonl.gz")), "expected archive after rotation"
+        after = _run_and_read(data_dir, capsys)
+
+        before["meta"].pop("generated")
+        after["meta"].pop("generated")
+        assert after == before

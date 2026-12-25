@@ -85,33 +85,49 @@ Two invariants hold this together, and both fail silently if broken:
 Prefer `session_of(event)` over parsing the id. The `session` field is
 authoritative; id surgery is a fallback for hook events only.
 
-Backfill runs from the SessionEnd hook, backgrounded, at most once per 6h
-(`--days 2`, ~5s over ~450 transcripts). A session that just ended may not be
-parsed until the next run; that lag is immaterial against a 7-day window and
+SessionEnd detaches ONE background pipeline in its own session (`start_new_session=True`,
+so it survives both fast hook exit and a hook-timeout process-group kill) that runs
+sequentially: `summarize.py`, `upload.py` (only on summarize success), `.seq-*` GC,
+`maintain.py` (always), `backfill.py --days 2 --quiet` (at most once per 6h), and
+`edit_stats.py --days 7` (at most once per 24h). A session that just ended may not be
+parsed by backfill until the next run; that lag is immaterial against a 7-day window and
 never double-counts.
 
-**Backfill and rotation share `.rotate.lock`.** `rotate_events()` rewrites
-events.jsonl read-filter-replace, and its docstring accepts the resulting
-loss window as bounded — which was true when hook.sh was the only appender
-(one line, microseconds) and false once backfill appended ~50k lines over
-seconds from the same SessionEnd. Backfill now takes the lock, covering
-`load_existing_ids()` as well as the writes, and declines rather than writing
-into a file being rewritten. If you add a third writer, it takes the lock too.
+**Small active log, full history in archives.** `maintain.py` stream-rotates
+`events.jsonl` once it exceeds `ROTATE_SIZE_BYTES` (at most once per 24h via
+`.rotate-last`, written only after a pass completes), keeping `ACTIVE_DAYS` (10 days;
+stats need 7) in `events.jsonl` and moving older/malformed lines to
+`events-archive-*.jsonl.gz` without ever deleting archives. Rotation catches up lines
+appended by `hook.sh` during the pass (shrinking the race window to milliseconds) and
+stages each archive under `.pending` before replacing `events.jsonl` so a kill at any
+point neither loses nor duplicates lines. `event_log.py` streams archives +
+`events.jsonl` for `analyze.py`, `rig.py`, and full-history `backfill.py`;
+`summarize.py` streams only `events.jsonl`.
 
-**The digest reports when measurement stops.** Every tripwire skips a tool
-whose `errors` is None, which is correct — but applied to all tools it makes
+**Backfill and rotation share `.rotate.lock`.** Backfill takes the lock across
+`load_existing_ids()` and writes, declining rather than racing a rewrite; rotation
+takes it non-blockingly and skips quietly without writing `.rotate-last` when backfill
+(including a separate daily timer) holds it. With `--days`, backfill skips events older
+than `ACTIVE_DAYS` so long-running transcripts never re-append archived history;
+without `--days`, it streams IDs from archives too. If you add a third writer, it takes
+the lock too.
+
+**The digest reports when measurement or maintenance stops.** Every tripwire skips a
+tool whose `errors` is None, which is correct — but applied to all tools it makes
 a dead backfill indistinguishable from a clean run. The measurement-down
 tripwire fires on that silence (0 error-observable calls above
 `UNMEASURED_MIN_CALLS`). Any digest line quoting a rate must also name its
 denominator; `test_maintain.py::TestDigestRateAlwaysNamesDenominator`
-enforces it.
+enforces it. Separately, `hooks/hook.sh` SessionStart warns if `events.jsonl` was
+modified within 24h while `digest.txt` is stale (>48h) or missing (with `events.jsonl`
+>1 MB so fresh installs stay silent), catching a dead background pipeline.
 
 ## Design Decisions (Do Not Re-Ask)
 - Agent analyzes data, not hardcoded heuristics
 - summarize.py is pure data preparation — no opinions or thresholds
 - An unmeasured population reports None, never 0 (see Error Measurement)
 - Session-scoped edit-without-read detection (resets per session ID)
-- Post-parse project filtering (correctness over string matching)
+- Cheap streaming pre-filter + exact post-parse project/time filtering (identical semantics, bounded memory)
 - Use `uv` for running tests, not pip
 - No CLI flags (always uses CWD project, 7-day window)
 - Separate tables for ecosystem data (skill_stats, mcp_server_stats, plugin_usage_aggregate)

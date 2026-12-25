@@ -112,6 +112,136 @@ class TestLoadEvents:
             result = load_events()
         assert len(result) == 1
 
+    def test_streaming_matches_reference_on_mixed_fixture(self, tmp_path):
+        """Fast pre-filtered streaming load_events must produce identical
+        output to the naive full-parse implementation on a tricky fixture:
+        compact & spaced JSON, non-ASCII project (raw UTF-8, \\u escapes,
+        uppercase hex \\u, escaped slashes \\/), project text inside another
+        field, malformed/undated/old/non-UTC lines, and ToolUse overlap."""
+        from summarize import prefer_transcript_events
+
+        now = datetime.now(timezone.utc)
+        recent_ts = (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        recent_offset_ts = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+        old_ts = (now - timedelta(days=14)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        proj = "/tmp/café-日本語/proj"
+
+        # Build raw JSONL lines exercising every representation
+        ev_jq_compact = json.dumps(
+            {
+                "v": 1, "id": "s1-1", "ts": recent_ts, "event": "PostToolUse",
+                "tool": "Read", "project": proj, "error": None, "source": "claude-code",
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        ev_py_spaced = json.dumps(
+            {
+                "v": 1, "id": "s2-t1", "ts": recent_ts, "event": "ToolUse",
+                "tool": "Edit", "project": proj, "error": "boom", "session": "s2",
+                "source": "claude-code",
+            },
+            ensure_ascii=True,
+        )
+        ev_s2_hook = json.dumps(
+            {
+                "v": 1, "id": "s2-1", "ts": recent_ts, "event": "PostToolUse",
+                "tool": "Edit", "project": proj, "error": None, "source": "claude-code",
+            },
+            ensure_ascii=False,
+        )
+        # Uppercase hex \u00E9 and escaped slashes \/
+        ev_unusual_escape = (
+            '{"v":1,"id":"s3-1","ts":"' + recent_offset_ts + '","event":"PostToolUse",'
+            '"tool":"Bash","project":"\\/tmp\\/caf\\u00E9-\\u65E5\\u672C\\u8A9E\\/proj",'
+            '"error":null,"source":"claude-code"}'
+        )
+        # Different project, but our project path appears inside "file" and "error"
+        ev_wrong_proj_mention = json.dumps(
+            {
+                "v": 1, "id": "s4-1", "ts": recent_ts, "event": "ToolUse",
+                "tool": "Read", "project": "/other/proj", "file": proj,
+                "error": f"see {proj}", "session": "s4", "source": "claude-code",
+            },
+            ensure_ascii=False,
+        )
+        # Old event in our project
+        ev_old = json.dumps(
+            {
+                "v": 1, "id": "s5-1", "ts": old_ts, "event": "PostToolUse",
+                "tool": "Grep", "project": proj, "error": None, "source": "claude-code",
+            },
+            ensure_ascii=False,
+        )
+        # Non-UTC offset recent event (+02:00)
+        tz_plus2 = timezone(timedelta(hours=2))
+        recent_plus2 = (now - timedelta(hours=3)).astimezone(tz_plus2).isoformat()
+        ev_plus2 = json.dumps(
+            {
+                "v": 1, "id": "s6-1", "ts": recent_plus2, "event": "PostToolUse",
+                "tool": "Glob", "project": proj, "error": None, "source": "claude-code",
+            },
+            ensure_ascii=False,
+        )
+        # Malformed and undated lines
+        bad_lines = [
+            "",
+            "   ",
+            "not valid json at all",
+            f'{{"ts":"{recent_ts}","project":"{proj}", truncated',
+            json.dumps({"v": 1, "id": "s7-1", "tool": "Read", "project": proj}, ensure_ascii=False),
+        ]
+
+        raw_lines = [
+            ev_jq_compact,
+            ev_py_spaced,
+            ev_s2_hook,
+            ev_unusual_escape,
+            ev_wrong_proj_mention,
+            ev_old,
+            ev_plus2,
+            *bad_lines,
+        ]
+        events_file = tmp_path / "events.jsonl"
+        events_file.write_text("\n".join(raw_lines) + "\n", encoding="utf-8")
+
+        def reference_load(days: int = 7, project: str | None = None) -> list[dict]:
+            cutoff = now - timedelta(days=days)
+            out = []
+            for line in events_file.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    ev = json.loads(line)
+                    if project and ev.get("project") != project:
+                        continue
+                    ts = datetime.fromisoformat(ev["ts"].replace("Z", "+00:00"))
+                    if ts >= cutoff:
+                        out.append(ev)
+                except (json.JSONDecodeError, KeyError):
+                    continue
+            return prefer_transcript_events(out)
+
+        with mock.patch("summarize.EVENTS_FILE", events_file):
+            got_proj = load_events(days=7, project=proj)
+            got_all = load_events(days=7, project=None)
+
+        assert got_proj == reference_load(days=7, project=proj)
+        assert {e["id"] for e in got_proj} == {"s1-1", "s2-t1", "s3-1", "s6-1"}
+        assert got_all == reference_load(days=7, project=None)
+        assert {e["id"] for e in got_all} == {"s1-1", "s2-t1", "s3-1", "s4-1", "s6-1"}
+
+    def test_load_events_streams_instead_of_read_text(self, tmp_path):
+        """load_events must stream the file rather than loading it whole via read_text."""
+        events_file = tmp_path / "events.jsonl"
+        _write_events([_make_event("Read", project="/p")], events_file)
+        with mock.patch("summarize.EVENTS_FILE", events_file):
+            with mock.patch.object(
+                Path, "read_text", side_effect=AssertionError("must stream, not read_text")
+            ):
+                result = load_events(project="/p")
+        assert len(result) == 1
+
 
 class TestComputeToolStatistics:
     def test_empty_events(self):
