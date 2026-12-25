@@ -21,6 +21,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from event_log import archive_segments, iter_events, parse_ts
+
 WINDOW_DAYS = [30, 90]
 
 # Launcher/interpreter tokens too generic to identify a server process
@@ -72,7 +74,8 @@ def collect_usage(
     now: datetime,
     warnings: list[str],
 ) -> tuple[dict[str, dict[str, Any]], list[str], int]:
-    """Scan events.jsonl for MCP server usage and skill invocations.
+    """Scan the live log and archives for MCP server usage and skill
+    invocations.
 
     Returns (usage, skill_events_30d, events_scanned) where usage maps
     the source-qualified server identity (e.g. "plugin:interknow/qmd",
@@ -84,24 +87,18 @@ def collect_usage(
     usage: dict[str, dict[str, Any]] = {}
     skill_events_30d: list[str] = []
     events_scanned = 0
-    if not events_file.exists():
+    if not events_file.exists() and not archive_segments(events_file.parent):
         warnings.append(f"events file not found: {events_file}")
         return usage, skill_events_30d, events_scanned
-    try:
-        lines = events_file.read_text().splitlines()
-    except OSError as e:
-        warnings.append(f"events file unreadable: {e}")
-        return usage, skill_events_30d, events_scanned
+
+    def _on_error(path: Path, exc: Exception) -> None:
+        warnings.append(f"events file unreadable: {path.name}: {exc}")
 
     cutoff_30 = now - timedelta(days=30)
     cutoff_90 = now - timedelta(days=90)
-    for line in lines:
-        if not line.strip():
-            continue
-        try:
-            ev = json.loads(line)
-            ts = datetime.fromisoformat(ev["ts"].replace("Z", "+00:00"))
-        except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+    for ev in iter_events(events_file, on_error=_on_error):
+        ts = parse_ts(ev.get("ts"))
+        if ts is None:
             continue
         events_scanned += 1
         if ev.get("event") not in ("PostToolUse", "ToolUse"):

@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+import event_log
 import maintain
 from maintain import (
     build_digest_lines,
@@ -72,7 +73,7 @@ def _write_rig(data_dir: Path, zero_use: list, scanned: int = 5000,
 def _archive_files(data_dir: Path) -> list[Path]:
     # Rotation order == creation order; sort by mtime with name tiebreak.
     return sorted(
-        data_dir.glob("events-archive-*.jsonl.gz"),
+        data_dir.glob("events-segment-*.jsonl.gz"),
         key=lambda p: (p.stat().st_mtime, p.name),
     )
 
@@ -85,127 +86,179 @@ def _read_archive(data_dir: Path) -> list[str]:
     return lines
 
 
+def _all_lines(data_dir: Path) -> list[str]:
+    """What readers see: every archived and live line."""
+    return [
+        raw.decode().rstrip("\n")
+        for raw in event_log.iter_event_lines(data_dir / "events.jsonl")
+    ]
+
+
+def _segments(data_dir: Path) -> list[Path]:
+    return sorted(data_dir.glob("events-segment-*.jsonl"))
+
+
 class TestRotation:
-    def test_no_rotation_under_threshold(self, tmp_path):
-        # Real 50MB threshold: a small file is left alone even if all-old
+    @pytest.fixture(autouse=True)
+    def _rotate_everything(self, monkeypatch):
+        monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
+
+    def test_no_rotation_under_threshold(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 50 * 1024 * 1024)
         events = tmp_path / "events.jsonl"
-        content = _make_line(days_ago=200) + "\n"
-        events.write_text(content)
+        events.write_text(_make_line(days_ago=200) + "\n")
         rotate_events(tmp_path)
-        assert events.read_text() == content
-        assert _archive_files(tmp_path) == []
+        assert events.exists()
+        assert list(tmp_path.glob("events-segment-*")) == []
 
     def test_missing_file_is_noop(self, tmp_path):
         rotate_events(tmp_path)
-        assert not (tmp_path / "events.jsonl").exists()
+        assert list(tmp_path.iterdir()) == []
 
-    def test_rotation_preserves_total_line_count(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
-        old = [_make_line(days_ago=100, seq=i) for i in range(5)]
-        recent = [_make_line(days_ago=1, seq=i) for i in range(3)]
+    def test_rotation_is_a_rename(self, tmp_path):
+        """Malformed and non-UTF-8 lines included, nothing is touched."""
+        content = b"\xff\xfe not utf-8\nnot json\n" + _make_line(1).encode() + b"\n"
         events = tmp_path / "events.jsonl"
-        events.write_text("\n".join(old + recent) + "\n")
+        events.write_bytes(content)
+        inode = events.stat().st_ino
         rotate_events(tmp_path)
-        kept = events.read_text().splitlines()
-        archived = _read_archive(tmp_path)
-        assert len(kept) + len(archived) == 8
-        assert kept == recent
-        assert archived == old
+        assert not events.exists()
+        (segment,) = _segments(tmp_path)
+        assert segment.stat().st_ino == inode
+        assert segment.read_bytes() == content
+        assert _archive_files(tmp_path) == []  # compressed only once quiet
 
-    def test_malformed_lines_archived_not_lost(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
-        good = _make_line(days_ago=1)
-        malformed = ["not valid json", '{"missing": "ts field"}']
-        events = tmp_path / "events.jsonl"
-        events.write_text("\n".join([malformed[0], good, malformed[1]]) + "\n")
+    def test_quiet_segment_is_compressed(self, tmp_path, monkeypatch):
+        content = b"\xff not utf-8\n" + _make_line(1).encode() + b"\n"
+        (tmp_path / "events.jsonl").write_bytes(content)
         rotate_events(tmp_path)
-        assert events.read_text().splitlines() == [good]
-        assert _read_archive(tmp_path) == malformed
-
-    def test_each_rotation_writes_own_archive(self, tmp_path, monkeypatch):
-        # One self-contained gzip per rotation: a crash appending to a
-        # shared archive can't corrupt earlier rotations.
-        monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
-        events = tmp_path / "events.jsonl"
-        first = _make_line(days_ago=100, seq=1)
-        second = _make_line(days_ago=95, seq=2)
-        events.write_text(first + "\n")
+        monkeypatch.setattr(maintain, "QUIET_SECS", 0)
         rotate_events(tmp_path)
-        events.write_text(second + "\n")
+        (archive,) = _archive_files(tmp_path)
+        assert gzip.decompress(archive.read_bytes()) == content
+        assert _segments(tmp_path) == []
+        assert list(tmp_path.glob(".events-*.tmp")) == []
+
+    @pytest.mark.parametrize("fresh", ["stamp", "mtime"])
+    def test_segment_is_quiet_only_if_stamp_and_mtime_are_old(self, tmp_path, fresh):
+        now = datetime.now(timezone.utc)
+        old = now - timedelta(days=2)
+        stamp = now if fresh == "stamp" else old
+        segment = tmp_path / f"events-segment-{stamp:%Y%m%dT%H%M%SZ}.jsonl"
+        segment.write_text("x\n")
+        if fresh == "stamp":
+            os.utime(segment, (old.timestamp(), old.timestamp()))
         rotate_events(tmp_path)
-        archives = _archive_files(tmp_path)
-        assert len(archives) == 2
-        # Each file is independently gunzip-readable, whole and alone.
-        contents = []
-        for path in archives:
-            with gzip.open(path, "rt") as f:
-                contents.append(f.read().splitlines())
-        assert sorted(contents) == sorted([[first], [second]])
+        assert segment.exists() and _archive_files(tmp_path) == []
 
-    def test_no_rewrite_when_nothing_old(self, tmp_path, monkeypatch):
-        # Oversized but all-recent: rotation must NOT rewrite an identical
-        # file (that would re-run the append-loss race on every SessionEnd).
-        monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
-        recent = [_make_line(days_ago=1, seq=i) for i in range(3)]
-        events = tmp_path / "events.jsonl"
-        events.write_text("\n".join(recent) + "\n")
-        inode_before = events.stat().st_ino
-
-        def no_write(*args, **kwargs):
-            raise AssertionError("rotation wrote despite nothing being old")
-
-        monkeypatch.setattr(maintain.tempfile, "mkstemp", no_write)
-        rotate_events(tmp_path)
-        assert events.stat().st_ino == inode_before  # never replaced
-        assert events.read_text().splitlines() == recent
-        assert _archive_files(tmp_path) == []
-
-    def test_invalid_utf8_rotation(self, tmp_path, monkeypatch):
-        # One invalid byte must not disable rotation forever: the mangled
-        # line archives as old, valid lines are kept/archived normally.
-        monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
-        good = _make_line(days_ago=1)
-        events = tmp_path / "events.jsonl"
-        events.write_bytes(b"\xff\xfe not utf-8\n" + (good + "\n").encode())
-        rotate_events(tmp_path)  # must not raise UnicodeDecodeError
-        assert events.read_text().splitlines() == [good]
-        archived = _read_archive(tmp_path)
-        assert len(archived) == 1
-        assert "not utf-8" in archived[0]
-
-    def test_lock_skip(self, tmp_path, monkeypatch):
-        # A concurrent rotation holds .rotate.lock — we skip silently.
-        monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
-        content = _make_line(days_ago=100) + "\n"
-        events = tmp_path / "events.jsonl"
-        events.write_text(content)
-        lock_fd = os.open(tmp_path / ".rotate.lock", os.O_CREAT | os.O_WRONLY)
-        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        try:
+    def test_rotations_in_one_second_do_not_collide(self, tmp_path, monkeypatch):
+        lines = [_make_line(1, seq=i) for i in range(4)]
+        for i, line in enumerate(lines):
+            (tmp_path / "events.jsonl").write_text(line + "\n")
+            monkeypatch.setattr(maintain, "QUIET_SECS", 0 if i % 2 else 3600)
             rotate_events(tmp_path)
-        finally:
-            os.close(lock_fd)
-        assert events.read_text() == content  # untouched
-        assert _archive_files(tmp_path) == []
+        assert sorted(_all_lines(tmp_path)) == sorted(lines)
 
-    def test_rotates_after_lock_released(self, tmp_path, monkeypatch):
-        # Sanity: the lock file left behind by a previous rotation does
-        # not block the next one.
-        monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
+    def test_unknown_files_are_left_alone(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(maintain, "QUIET_SECS", 0)
+        mine = tmp_path / "events-segment-manual-backup.jsonl"
+        mine.write_text("keep\n")
+        rotate_events(tmp_path)
+        assert mine.read_text() == "keep\n"
+
+    def test_append_opened_before_the_rename_survives(self, tmp_path, monkeypatch):
         events = tmp_path / "events.jsonl"
-        events.write_text(_make_line(days_ago=100, seq=1) + "\n")
+        first, late = _make_line(1, seq=1), _make_line(0, seq=2)
+        events.write_text(first + "\n")
+        with open(events, "ab", buffering=0) as appender:
+            rotate_events(tmp_path)
+            appender.write((late + "\n").encode())
+        assert _all_lines(tmp_path) == [first, late]
+        monkeypatch.setattr(maintain, "QUIET_SECS", 0)
         rotate_events(tmp_path)
-        events.write_text(_make_line(days_ago=95, seq=2) + "\n")
+        assert _segments(tmp_path) == []
+        assert _all_lines(tmp_path) == [first, late]
+
+    def test_segment_that_grows_while_compressing_is_kept(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(maintain, "QUIET_SECS", 0)
+        first, late = _make_line(1, seq=1), _make_line(0, seq=2)
+        segment = tmp_path / "events-segment-20260101T000000Z.jsonl"
+        segment.write_text(first + "\n")
+        real_replace = os.replace
+
+        def replace(src, dst):
+            real_replace(src, dst)
+            with open(segment, "a") as f:
+                f.write(late + "\n")
+
+        monkeypatch.setattr(maintain.os, "replace", replace)
         rotate_events(tmp_path)
-        assert len(_archive_files(tmp_path)) == 2
+        assert _all_lines(tmp_path) == [first, late]  # plain wins over the short .gz
+        monkeypatch.setattr(maintain.os, "replace", real_replace)
+        rotate_events(tmp_path)
+        assert _segments(tmp_path) == []
+        assert _all_lines(tmp_path) == [first, late]
+
+    @pytest.mark.parametrize("after", [False, True], ids=["before", "after"])
+    @pytest.mark.parametrize("step,nth", [
+        ("rename", 1),
+        *((step, nth) for step in ("fsync", "replace", "unlink") for nth in (1, 2)),
+        ("fsync", 3), ("fsync", 4),
+    ])
+    @pytest.mark.parametrize("error", [SystemExit(9), OSError(28, "No space left")])
+    def test_stop_at_any_step_with_appends_loses_and_repeats_nothing(
+        self, tmp_path, monkeypatch, step, nth, after, error
+    ):
+        """Fail just before or after each file operation, while hook.sh appends
+        at every one of them. Readers must see each line exactly once, at the
+        moment of failure and again after the next run."""
+        events = tmp_path / "events.jsonl"
+        expected = [_make_line(1, seq=i) for i in range(5)]
+        earlier = tmp_path / "events-segment-20260101T000000Z.jsonl"
+        earlier.write_text("\n".join(expected[:2]) + "\n")
+        os.utime(earlier, (0, 0))
+        events.write_text("\n".join(expected[2:]) + "\n")
+        monkeypatch.setattr(maintain, "QUIET_SECS", 0)
+
+        def append():
+            line = _make_line(0, seq=100 + len(expected))
+            expected.append(line)
+            with open(events, "a") as f:
+                f.write(line + "\n")
+
+        calls = {"n": 0}
+        with monkeypatch.context() as m:
+            def wrap(name, real):
+                def op(*args, **kwargs):
+                    append()
+                    calls["n"] += name == step
+                    stop = name == step and calls["n"] == nth
+                    if stop and not after:
+                        raise error
+                    result = real(*args, **kwargs)
+                    append()
+                    if stop:
+                        raise error
+                    return result
+                return op
+
+            for name in ("rename", "replace", "fsync"):
+                m.setattr(maintain.os, name, wrap(name, getattr(os, name)))
+            m.setattr(Path, "unlink", wrap("unlink", Path.unlink))
+            try:
+                rotate_events(tmp_path)
+            except (SystemExit, OSError):
+                pass
+        assert calls["n"] == nth, "the step was never reached"
+        assert sorted(_all_lines(tmp_path)) == sorted(expected)
+        rotate_events(tmp_path)
+        rotate_events(tmp_path)
+        assert sorted(_all_lines(tmp_path)) == sorted(expected)
+        assert _segments(tmp_path) == []
 
     def test_tmp_unlinked_when_replace_fails(self, tmp_path, monkeypatch):
-        # ENOSPC-style failure between mkstemp and os.replace must not
-        # strand .events-*.tmp files.
-        monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
-        content = _make_line(days_ago=100) + "\n"
-        events = tmp_path / "events.jsonl"
-        events.write_text(content)
+        monkeypatch.setattr(maintain, "QUIET_SECS", 0)
+        (tmp_path / "events.jsonl").write_text(_make_line(1) + "\n")
 
         def broken_replace(src, dst):
             raise OSError(28, "No space left on device")
@@ -213,26 +266,42 @@ class TestRotation:
         monkeypatch.setattr(maintain.os, "replace", broken_replace)
         with pytest.raises(OSError):
             rotate_events(tmp_path)
-        monkeypatch.undo()
         assert list(tmp_path.glob(".events-*.tmp")) == []
-        assert events.read_text() == content  # source intact
+        assert len(_all_lines(tmp_path)) == 1
 
-    def test_fsync_called_before_replace(self, tmp_path, monkeypatch):
-        # Power-loss safety: both the archive and the rewritten events
-        # file are fsynced before os.replace.
-        monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
+    def test_gz_and_directory_synced_before_the_plain_file_goes(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(maintain, "QUIET_SECS", 0)
+        (tmp_path / "events.jsonl").write_text(_make_line(1) + "\n")
+        order = []
+        for name in ("fsync", "replace"):
+            real = getattr(os, name)
+            monkeypatch.setattr(
+                maintain.os, name,
+                lambda *a, _n=name, _r=real: (order.append(_n), _r(*a))[1],
+            )
+        real_unlink = Path.unlink
+        monkeypatch.setattr(
+            Path, "unlink", lambda p, **k: (order.append("unlink"), real_unlink(p, **k))[1]
+        )
+        rotate_events(tmp_path)
+        assert order == ["fsync", "replace", "fsync", "unlink"]
+
+    def test_lock_skip(self, tmp_path, monkeypatch):
+        # Another rotation or a backfill holds the lock: leave the log alone,
+        # but still write the digest.
+        monkeypatch.setattr(maintain, "DATA_DIR", tmp_path)
         events = tmp_path / "events.jsonl"
         events.write_text(_make_line(days_ago=100) + "\n")
-        real_fsync = os.fsync
-        synced = []
-
-        def spy_fsync(fd):
-            synced.append(fd)
-            real_fsync(fd)
-
-        monkeypatch.setattr(maintain.os, "fsync", spy_fsync)
-        rotate_events(tmp_path)
-        assert len(synced) >= 2
+        lock_fd = os.open(tmp_path / ".rotate.lock", os.O_CREAT | os.O_WRONLY)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            maintain.main()
+            assert events.exists()
+            assert (tmp_path / "digest.txt").exists()
+        finally:
+            os.close(lock_fd)
+        maintain.main()  # the lock file left behind does not block
+        assert not events.exists()
 
 
 class TestHasFreshEvents:
@@ -246,6 +315,12 @@ class TestHasFreshEvents:
 
     def test_missing_file(self, tmp_path):
         assert not has_fresh_events(tmp_path)
+
+    def test_fresh_events_just_rotated(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
+        (tmp_path / "events.jsonl").write_text(_make_line(days_ago=0) + "\n")
+        rotate_events(tmp_path)
+        assert has_fresh_events(tmp_path)
 
     def test_malformed_only(self, tmp_path):
         (tmp_path / "events.jsonl").write_text("not json\n")
@@ -528,7 +603,7 @@ class TestTmpGc:
         stale = time.time() - 2 * 86400
         old_events = tmp_path / ".events-abc123.tmp"
         old_events.write_text("stranded")
-        old_archive = tmp_path / ".events-archive-def456.tmp"
+        old_archive = tmp_path / ".events-segment-def456.tmp"
         old_archive.write_text("stranded")
         os.utime(old_events, (stale, stale))
         os.utime(old_archive, (stale, stale))
@@ -546,6 +621,16 @@ class TestTmpGc:
         os.utime(events, (stale, stale))
         gc_tmp_files(tmp_path)
         assert events.exists()
+
+    def test_sweeps_stale_stats_tmps_and_spares_archives(self, tmp_path):
+        stale = time.time() - 2 * 86400
+        tmp = tmp_path / ".stats-dead.tmp"
+        archive = tmp_path / "events-segment-20260101T000000Z.jsonl"
+        for p in (tmp, archive):
+            p.write_text("x")
+            os.utime(p, (stale, stale))
+        gc_tmp_files(tmp_path)
+        assert not tmp.exists() and archive.exists()
 
     def test_empty_dir_is_noop(self, tmp_path):
         gc_tmp_files(tmp_path)
@@ -595,3 +680,26 @@ class TestSafety:
             capture_output=True,
         )
         assert result.returncode == 0
+
+
+class TestRotationMemoryBound:
+    def test_compression_streams(self, tmp_path, monkeypatch):
+        import tracemalloc
+
+        monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
+        monkeypatch.setattr(maintain, "QUIET_SECS", 0)
+        block = (_make_line(days_ago=1, seq=1) + "\n").encode() * 1000
+        blocks = 60 * 1024 * 1024 // len(block)
+        with open(tmp_path / "events.jsonl", "wb") as f:
+            for _ in range(blocks):
+                f.write(block)
+        tracemalloc.start()
+        try:
+            rotate_events(tmp_path)
+            _current, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert peak < 15 * 1024 * 1024
+        (archive,) = _archive_files(tmp_path)
+        with gzip.open(archive, "rb") as gz:
+            assert sum(1 for _ in gz) == blocks * 1000

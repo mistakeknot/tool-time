@@ -2,9 +2,9 @@
 """tool-time maintenance.
 
 Runs on SessionEnd (after summarize.py has refreshed stats.json) to do
-housekeeping: rotate an oversized events.jsonl into a gzip archive, write
-a small digest.txt of surfacing signals for SessionStart, and GC stale
-.seq-* session counters.
+housekeeping: write a small digest.txt of surfacing signals for SessionStart,
+rotate an oversized events.jsonl into an archive segment, and GC stale
+.seq-* session counters and temp files.
 
 Unlike summarize.py (pure data preparation), this script owns a few
 minimal surfacing thresholds — they mirror the flagging thresholds in
@@ -18,6 +18,7 @@ the script always exits 0.
 import gzip
 import json
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -26,6 +27,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from event_log import archive_segments, archive_stamp, parse_ts
+
 try:
     import fcntl
 except ImportError:  # non-POSIX — rotation runs unlocked rather than crashing
@@ -33,9 +36,10 @@ except ImportError:  # non-POSIX — rotation runs unlocked rather than crashing
 
 DATA_DIR = Path.home() / ".claude" / "tool-time"
 
-# Rotation: keep events.jsonl bounded; archive old lines rather than delete
+# Rotation: keep events.jsonl bounded; archives are kept forever
 ROTATE_SIZE_BYTES = 50 * 1024 * 1024
-ARCHIVE_AGE_DAYS = 90
+# Compress a segment only once no append can still be on its way into it.
+QUIET_SECS = 3600
 
 # Digest tripwires (surfacing heuristics only — see module docstring)
 FRESH_EVENTS_HOURS = 24
@@ -67,19 +71,6 @@ SEQ_GC_DAYS = 7
 TMP_GC_DAYS = 1               # orphaned rotation temp files
 
 
-def _parse_iso(ts_raw: Any) -> datetime | None:
-    """Parse an ISO-8601 timestamp to an aware UTC datetime, or None."""
-    if not isinstance(ts_raw, str):
-        return None
-    try:
-        ts = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if ts.tzinfo is None:
-        ts = ts.replace(tzinfo=timezone.utc)
-    return ts
-
-
 def _line_ts(line: str) -> datetime | None:
     """Extract the event timestamp from a JSONL line, or None if malformed."""
     try:
@@ -88,7 +79,7 @@ def _line_ts(line: str) -> datetime | None:
         return None
     if not isinstance(ev, dict):
         return None
-    return _parse_iso(ev.get("ts"))
+    return parse_ts(ev.get("ts"))
 
 
 def _load_json(path: Path) -> dict[str, Any] | None:
@@ -124,34 +115,22 @@ def _write_atomic(
 
 
 def rotate_events(data_dir: Path) -> None:
-    """Rotate events.jsonl once it exceeds ROTATE_SIZE_BYTES.
+    """Move an oversized events.jsonl aside, then compress quiet segments.
 
-    Lines older than ARCHIVE_AGE_DAYS go to a fresh, self-contained
-    events-archive-<UTC stamp>.jsonl.gz (written via temp file +
-    os.replace, so a crash never corrupts an existing archive and every
-    archive stays independently readable); the remaining lines are
-    rewritten atomically the same way. Malformed lines — including any
-    produced by invalid UTF-8 bytes, which are decoded with
-    errors='replace' — count as old: they are archived, never dropped.
+    Rotation is one atomic rename to events-segment-<UTC stamp>.jsonl; the next
+    append creates a new events.jsonl. No line is read, moved or judged, so
+    hook.sh needs no lock: an append that opened the file just before the
+    rename lands in the segment, which every reader reads.
 
-    If nothing is old yet, we return WITHOUT rewriting: the file simply
-    stays oversized until lines age past ARCHIVE_AGE_DAYS. That is
-    deliberate — rewriting an identical file would re-run the loss race
-    below on every SessionEnd for no benefit.
+    Compression runs an hour later, and the plain segment stays the source of
+    truth until its .gz is safely on disk. A kill or error at any point leaves
+    either the plain file or a complete .gz, and the next run simply redoes it.
 
-    Concurrency: a non-blocking flock on .rotate.lock ensures only one
-    session rotates at a time (a second concurrent SessionEnd skips
-    silently). The lock does NOT cover appenders, though: hook.sh keeps
-    appending to events.jsonl while we read-filter-replace, so any line
-    appended between our read and our os.replace is lost. On a >50 MB
-    file that window is real — hundreds of milliseconds — and it recurs
-    on every rotation that archives lines. We accept that bounded loss
-    rather than serialize every append through a lock.
+    .rotate.lock keeps out other rotations and backfill.py, whose duplicate
+    check needs the set of files to hold still. If it is taken, skip silently.
     """
     events_file = data_dir / "events.jsonl"
-    if not events_file.exists():
-        return
-    if events_file.stat().st_size <= ROTATE_SIZE_BYTES:
+    if not _oversized(events_file) and not _plain_segments(data_dir):
         return
 
     if fcntl is None:
@@ -162,70 +141,85 @@ def rotate_events(data_dir: Path) -> None:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            return  # another session is rotating right now — skip silently
+            return
         _rotate_locked(data_dir, events_file)
     finally:
         os.close(lock_fd)  # releases the flock
 
 
+def _oversized(events_file: Path) -> bool:
+    try:
+        return events_file.stat().st_size > ROTATE_SIZE_BYTES
+    except FileNotFoundError:  # none yet, or another run just rotated it
+        return False
+
+
+def _plain_segments(data_dir: Path) -> list[Path]:
+    return [p for p in archive_segments(data_dir) if p.exists()]
+
+
 def _rotate_locked(data_dir: Path, events_file: Path) -> None:
-    """The read-filter-replace body of rotate_events (lock held)."""
-    cutoff = datetime.now(timezone.utc) - timedelta(days=ARCHIVE_AGE_DAYS)
-    keep: list[str] = []
-    old: list[str] = []
-    # errors='replace': one invalid byte must not disable rotation forever;
-    # the mangled line fails JSON parsing and is archived as old.
-    for line in events_file.read_text(errors="replace").splitlines():
-        ts = _line_ts(line)
-        if ts is None or ts < cutoff:
-            old.append(line)
-        else:
-            keep.append(line)
+    if _oversized(events_file):
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        segment = data_dir / f"events-segment-{stamp}.jsonl"
+        n = 0
+        while segment in archive_segments(data_dir):
+            n += 1
+            segment = data_dir / f"events-segment-{stamp}-{n}.jsonl"
+        os.rename(events_file, segment)
 
-    if not old:
-        return  # nothing to archive — leave the file untouched (see docstring)
+    for segment in _plain_segments(data_dir):
+        last_write = max(archive_stamp(segment).timestamp(), segment.stat().st_mtime)
+        if time.time() - last_write >= QUIET_SECS:
+            _compress(data_dir, segment)
 
-    # Archive first: if we crash before the events replace, events.jsonl is
-    # intact (worst case a re-run re-archives the same old lines into a new
-    # archive file).
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    archive_file = data_dir / f"events-archive-{stamp}.jsonl.gz"
-    n = 1
-    while archive_file.exists():
-        archive_file = data_dir / f"events-archive-{stamp}-{n}.jsonl.gz"
-        n += 1
 
-    def write_archive(f: BinaryIO) -> None:
-        with gzip.open(f, "wt") as gz:
-            gz.write("\n".join(old) + "\n")
+def _compress(data_dir: Path, segment: Path) -> None:
+    """Write segment.gz from the plain file, then drop the plain file."""
+    copied = 0
 
-    def write_keep(f: BinaryIO) -> None:
-        if keep:
-            f.write(("\n".join(keep) + "\n").encode())
+    def write_gz(out: BinaryIO) -> None:
+        nonlocal copied
+        with open(segment, "rb") as src:
+            with gzip.GzipFile(filename="", fileobj=out, mode="wb", compresslevel=6) as gz:
+                shutil.copyfileobj(src, gz, 1024 * 1024)
+            copied = src.tell()
 
-    _write_atomic(data_dir, ".events-archive-", archive_file, write_archive)
-    _write_atomic(data_dir, ".events-", events_file, write_keep)
+    gz_file = segment.with_name(segment.name + ".gz")
+    _write_atomic(data_dir, ".events-segment-", gz_file, write_gz)
+    _fsync_dir(data_dir)  # the .gz must survive power loss before the unlink
+    if segment.stat().st_size == copied:
+        segment.unlink()
+
+
+def _fsync_dir(path: Path) -> None:
+    if os.name != "posix":
+        return
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def has_fresh_events(data_dir: Path, hours: int = FRESH_EVENTS_HOURS) -> bool:
-    """True if events.jsonl has any event newer than `hours`.
+    """True if the log has any event newer than `hours`.
 
-    Only scans the tail of the file (events are append-ordered), so the
-    check stays cheap even on a large log.
+    Only scans the tail of the live file and of a segment rotated within the
+    last hour (events are append-ordered), so the check stays cheap.
     """
-    events_file = data_dir / "events.jsonl"
-    if not events_file.exists():
-        return False
     cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
-    with open(events_file, "rb") as f:
-        f.seek(0, os.SEEK_END)
-        size = f.tell()
-        f.seek(max(0, size - DIGEST_TAIL_BYTES))
-        tail = f.read().decode("utf-8", errors="replace")
-    for line in tail.splitlines():
-        ts = _line_ts(line)
-        if ts is not None and ts >= cutoff:
-            return True
+    for path in [data_dir / "events.jsonl", *_plain_segments(data_dir)[-1:]]:
+        if not path.exists():
+            continue
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - DIGEST_TAIL_BYTES))
+            tail = f.read().decode("utf-8", errors="replace")
+        for line in tail.splitlines():
+            ts = _line_ts(line)
+            if ts is not None and ts >= cutoff:
+                return True
     return False
 
 
@@ -241,7 +235,7 @@ def build_digest_lines(data_dir: Path) -> list[str]:
     if has_fresh_events(data_dir):
         stale = stats is None
         if stats is not None:
-            generated = _parse_iso(stats.get("generated"))
+            generated = parse_ts(stats.get("generated"))
             total = stats.get("total_events")
             tools = stats.get("tools")
             if generated is None or generated < now - timedelta(days=STALE_STATS_DAYS):
@@ -321,7 +315,7 @@ def build_digest_lines(data_dir: Path) -> list[str]:
     # what to change, "2.3% error rate" does not.
     edit_stats = _load_json(data_dir / "edit_stats.json")
     if edit_stats is not None:
-        generated = _parse_iso(edit_stats.get("generated"))
+        generated = parse_ts(edit_stats.get("generated"))
         totals = edit_stats.get("totals")
         kinds = edit_stats.get("failure_kinds")
         if (
@@ -357,7 +351,7 @@ def build_digest_lines(data_dir: Path) -> list[str]:
     if rig is not None:
         meta = rig.get("meta")
         scanned = meta.get("events_scanned") if isinstance(meta, dict) else None
-        rig_generated = _parse_iso(meta.get("generated")) if isinstance(meta, dict) else None
+        rig_generated = parse_ts(meta.get("generated")) if isinstance(meta, dict) else None
         if (
             isinstance(scanned, int)
             and scanned >= RIG_MIN_EVENTS_SCANNED
@@ -398,13 +392,13 @@ def gc_seq_files(data_dir: Path) -> None:
 
 
 def gc_tmp_files(data_dir: Path) -> None:
-    """Delete orphaned .events-*.tmp rotation files older than TMP_GC_DAYS.
+    """Delete orphaned .events-*.tmp and .stats-*.tmp older than TMP_GC_DAYS.
 
-    rotate_events unlinks its temp file on failure, but a hard kill (or
-    power loss) between mkstemp and os.replace can still strand one.
+    maintain.py and summarize.py unlink their temp files on failure, but a
+    hard kill (or power loss) before os.replace can still strand one.
     """
     cutoff = time.time() - TMP_GC_DAYS * 86400
-    for path in data_dir.glob(".events-*.tmp"):
+    for path in [*data_dir.glob(".events-*.tmp"), *data_dir.glob(".stats-*.tmp")]:
         try:
             if path.stat().st_mtime < cutoff:
                 path.unlink()
@@ -420,11 +414,11 @@ def main() -> None:
     except OSError:
         return
     try:
-        rotate_events(DATA_DIR)
+        write_digest(DATA_DIR)
     except Exception:
         pass
     try:
-        write_digest(DATA_DIR)
+        rotate_events(DATA_DIR)
     except Exception:
         pass
     try:

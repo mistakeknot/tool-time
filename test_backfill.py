@@ -11,6 +11,8 @@ import json
 import os
 import subprocess
 import sys
+
+import pytest
 from pathlib import Path
 
 from parsers import parse_claude_code
@@ -300,12 +302,247 @@ def test_rotation_defers_while_backfill_holds_the_lock(tmp_path, monkeypatch):
     finally:
         os.close(lock_fd)
 
-    assert events.read_text() == before, "rotation rewrote the file mid-append"
-    assert not list(tmp_path.glob("events-archive-*.jsonl.gz"))
+    assert events.read_text() == before, "rotation moved the file mid-backfill"
+    assert not list(tmp_path.glob("events-segment-*"))
 
     # ...and once the lock is free, it does rotate — otherwise the assertion
     # above would pass for the wrong reason (e.g. nothing was old enough).
     maintain.rotate_events(tmp_path)
-    assert list(tmp_path.glob("events-archive-*.jsonl.gz")), (
+    assert list(tmp_path.glob("events-segment-*.jsonl")), (
         "control failed: rotation never archives, so the skip proved nothing"
     )
+
+
+def _write_dated_transcript(
+    tmp_path: Path, session_id: str, calls: list[tuple[str, str, str]]
+) -> Path:
+    """Build a Claude Code transcript with explicit ISO timestamps per call.
+    calls: (tool_name, file_path, iso_ts)
+    """
+    lines = []
+    for i, (tool, path, iso_ts) in enumerate(calls):
+        tuid = f"toolu_{i:04d}"
+        lines.append({
+            "type": "assistant",
+            "sessionId": session_id,
+            "cwd": "/proj",
+            "timestamp": iso_ts,
+            "message": {
+                "model": "claude-opus-5",
+                "content": [{
+                    "type": "tool_use", "id": tuid, "name": tool,
+                    "input": {"file_path": path} if path else {},
+                }],
+            },
+        })
+        lines.append({
+            "type": "user",
+            "sessionId": session_id,
+            "timestamp": iso_ts,
+            "message": {
+                "content": [{
+                    "type": "tool_result", "tool_use_id": tuid,
+                    "is_error": False, "content": "ok",
+                }],
+            },
+        })
+    p = tmp_path / f"{session_id}.jsonl"
+    p.write_text("\n".join(json.dumps(x) for x in lines) + "\n")
+    return p
+
+
+@pytest.fixture
+def log(tmp_path, monkeypatch):
+    """A temporary log with one transcript holding a 20-day-old and a
+    1-day-old event. Returns run(*argv) -> sorted ids of every recorded line."""
+    from datetime import datetime, timedelta, timezone
+    import backfill
+    import event_log
+    import maintain
+
+    now = datetime.now(timezone.utc)
+    ts = [(now - timedelta(days=d)).strftime("%Y-%m-%dT%H:%M:%SZ") for d in (20, 1)]
+    monkeypatch.setattr(backfill, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(backfill, "EVENTS_FILE", tmp_path / "events.jsonl")
+    monkeypatch.setattr(backfill, "LOCK_FILE", tmp_path / ".rotate.lock")
+    monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
+    t = _write_dated_transcript(tmp_path, "sess", [
+        ("Read", "/old.py", ts[0]), ("Edit", "/new.py", ts[1]),
+    ])
+    monkeypatch.setattr(backfill, "find_claude_code_sessions", lambda: [t])
+    monkeypatch.setattr(backfill, "find_codex_sessions", lambda: [])
+    monkeypatch.setattr(backfill, "find_openclaw_sessions", lambda: [])
+
+    def run(*argv):
+        monkeypatch.setattr(sys, "argv", ["backfill.py", "--quiet", *argv])
+        backfill.main()
+        return sorted(
+            json.loads(line)["id"]
+            for line in event_log.iter_event_lines(tmp_path / "events.jsonl")
+        )
+
+    return run
+
+
+@pytest.mark.parametrize("argv", [[], ["--days", "2"], ["--days", "30"]])
+@pytest.mark.parametrize("quiet_secs", [3600, 0], ids=["plain", "gz"])
+def test_backfill_after_rotation_adds_no_duplicates(log, tmp_path, monkeypatch, argv, quiet_secs):
+    import maintain
+
+    monkeypatch.setattr(maintain, "QUIET_SECS", quiet_secs)
+    before = log()
+    assert len(before) == 2
+    maintain.rotate_events(tmp_path)
+    assert not (tmp_path / "events.jsonl").exists()
+    assert log(*argv) == before
+
+
+def test_days_window_reaches_unseen_older_events(log):
+    assert len(log("--days", "2")) == 1
+    assert len(log("--days", "30")) == 2
+
+
+@pytest.mark.parametrize("quiet_secs", [None, 3600, 0], ids=["live", "plain", "gz"])
+def test_every_reader_counts_every_timestamp_form(log, tmp_path, monkeypatch, quiet_secs):
+    """Real Codex parser -> backfill -> each reader's own numbers. Codex
+    passes a transcript's timestamp through as it finds it."""
+    from datetime import datetime, timedelta, timezone
+    import analyze
+    import backfill
+    import maintain
+    import rig
+    import summarize
+
+    now = datetime.now(timezone.utc)
+    recent, old = now - timedelta(hours=2), now - timedelta(days=9)
+    stamps = [
+        int(recent.timestamp() * 1000),
+        recent.timestamp() * 1000,
+        recent.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        recent.strftime("%Y-%m-%dT%H:%M:%S.123456+00:00"),
+        recent.strftime("%Y-%m-%dT%H:%M:%S"),
+        recent.astimezone(timezone(timedelta(hours=5))).isoformat(),
+        int(old.timestamp() * 1000),
+        old.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    ]
+    rollout = tmp_path / "rollout-x.jsonl"
+    rollout.write_text("".join(json.dumps(r) + "\n" for r in [
+        {"timestamp": stamps[0], "type": "session_meta", "payload": {"cwd": "/p"}},
+        *({"timestamp": ts, "type": "response_item", "payload": {
+            "type": "function_call", "name": "mcp__srv__do", "arguments": "{}",
+            "call_id": f"c{i}"}} for i, ts in enumerate(stamps)),
+    ]))
+    monkeypatch.setattr(backfill, "find_claude_code_sessions", lambda: [])
+    monkeypatch.setattr(backfill, "find_codex_sessions", lambda: [rollout])
+    ids = log("--days", "2")
+    assert len(ids) == 8
+    if quiet_secs is not None:
+        monkeypatch.setattr(maintain, "QUIET_SECS", quiet_secs)
+        maintain.rotate_events(tmp_path)
+    assert log("--days", "2") == ids
+
+    events_file = tmp_path / "events.jsonl"
+    monkeypatch.setattr(summarize, "EVENTS_FILE", events_file)
+    monkeypatch.setattr(analyze, "EVENTS_FILE", events_file)
+    week = summarize.load_events(days=7, project="/p")
+    assert len(week) == 6
+    assert len(analyze.load_all_events(since=now - timedelta(days=7))) == 6
+    assert len(analyze.load_all_events(since=now - timedelta(days=30))) == 8
+    usage, _skills, scanned = rig.collect_usage(events_file, now, [])
+    assert scanned == 8
+    (server,) = usage.values()
+    assert server["calls_30d"] == 8
+    assert abs(server["last_used"] - recent) < timedelta(seconds=2)
+
+
+def _counts(tmp_path, monkeypatch, project="/p"):
+    """What each reader reports for the log in tmp_path."""
+    from datetime import datetime, timedelta, timezone
+    import analyze
+    import rig
+    import summarize
+
+    now = datetime.now(timezone.utc)
+    events_file = tmp_path / "events.jsonl"
+    monkeypatch.setattr(summarize, "EVENTS_FILE", events_file)
+    monkeypatch.setattr(analyze, "EVENTS_FILE", events_file)
+    tools = summarize.compute_tool_statistics(summarize.load_events(project=project))["tools"]
+    analysis = analyze.run_analysis(since=now - timedelta(days=200), tz=timezone.utc)
+    usage, _skills, _scanned = rig.collect_usage(events_file, now, [])
+    return (
+        sum(t["calls"] for t in tools.values()),
+        analysis["event_count"],
+        sum(u["calls_total"] for u in usage.values()),
+    )
+
+
+def test_archives_of_older_versions_are_never_counted(tmp_path, monkeypatch):
+    """Before 0.4.5, backfill could record an archived call again, with a
+    corrected error or, across 0.4.1, another id. Only the later copy counts,
+    as in those versions."""
+    import gzip
+    import time
+    import maintain
+
+    def event(eid, error=None):
+        return json.dumps({
+            "v": 1, "id": eid, "ts": int(time.time() * 1000) - 5000, "event": "ToolUse",
+            "tool": "mcp__s__do", "project": "/p", "error": error, "session": "sess"}) + "\n"
+
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    old = tmp_path / f"events-archive-{stamp}.jsonl.gz"
+    content = gzip.compress((event("sess-t1") + event("sess-2")).encode())
+    old.write_bytes(content)
+    (tmp_path / "events.jsonl").write_text(event("sess-t1", "boom") + event("sess-t2"))
+    monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
+    monkeypatch.setattr(maintain, "QUIET_SECS", 0)
+    for _state in ("live", "rotated"):
+        assert _counts(tmp_path, monkeypatch) == (2, 2, 2)
+        import summarize
+        tools = summarize.compute_tool_statistics(summarize.load_events(project="/p"))["tools"]
+        assert tools["mcp__s__do"]["errors"] == 1
+        maintain.rotate_events(tmp_path)
+    assert old.read_bytes() == content
+
+
+def test_structured_fields_do_not_stop_the_readers(tmp_path, monkeypatch):
+    """hook.sh records tool_input.skill as it is, and an MCP tool may take an
+    object there."""
+    import time
+
+    good = {"v": 1, "id": "a-1", "ts": int(time.time() * 1000), "event": "PostToolUse",
+            "tool": "mcp__s__do", "project": "/p", "error": None, "source": "claude-code"}
+    odd = [{**good, "id": f"a-{i}", field: value} for i, (field, value) in enumerate(
+        [(f, v) for f in ("skill", "file", "model", "source", "session")
+         for v in ({"k": [1]}, ["x"], 7, None, True)], 2)]
+    (tmp_path / "events.jsonl").write_text(
+        "".join(json.dumps(e) + "\n" for e in [good, *odd]))
+    assert _counts(tmp_path, monkeypatch) == (26, 26, 26)
+
+
+@pytest.mark.parametrize("content", [b"not gzip", b""], ids=["corrupt", "empty"])
+def test_unreadable_archive_stops_backfill(log, tmp_path, capsys, content):
+    """Its ids are unknown, so writing could duplicate events."""
+    from datetime import datetime, timezone
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    (tmp_path / f"events-segment-{stamp}.jsonl.gz").write_bytes(content)
+    assert log() == []
+    assert "backfill skipped" in capsys.readouterr().err
+    import backfill
+    os.close(backfill.acquire_rotate_lock(timeout=0))  # lock was released
+
+
+def test_load_existing_ids_streams_without_read_text(tmp_path, monkeypatch):
+    """load_existing_ids must stream instead of reading the whole file into memory."""
+    import backfill
+
+    events_file = tmp_path / "events.jsonl"
+    events_file.write_text(json.dumps({"id": "s1-t1", "event": "ToolUse"}) + "\n")
+    monkeypatch.setattr(backfill, "EVENTS_FILE", events_file)
+
+    def no_read_text(self, *args, **kwargs):
+        raise AssertionError("load_existing_ids must stream, not call read_text")
+
+    monkeypatch.setattr(Path, "read_text", no_read_text)
+    assert backfill.load_existing_ids() == {"s1-t1"}

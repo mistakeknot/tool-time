@@ -27,7 +27,7 @@ from analyze import (
     is_error_event,
     load_all_events,
     normalize_tool_name,
-    parse_timestamp,
+    parse_ts,
     run_analysis,
 )
 
@@ -160,19 +160,19 @@ class TestExtractSessionId:
 
 class TestParseTimestamp:
     def test_iso_string(self):
-        ts = parse_timestamp("2026-01-15T12:00:00Z")
+        ts = parse_ts("2026-01-15T12:00:00Z")
         assert ts == datetime(2026, 1, 15, 12, 0, 0, tzinfo=timezone.utc)
 
     def test_numeric_ms(self):
         # 2026-01-15T12:00:00Z in milliseconds
         ms = int(datetime(2026, 1, 15, 12, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
-        ts = parse_timestamp(ms)
+        ts = parse_ts(ms)
         assert ts.year == 2026 and ts.month == 1 and ts.day == 15
 
     def test_invalid(self):
-        assert parse_timestamp("not-a-date") is None
-        assert parse_timestamp(None) is None
-        assert parse_timestamp("") is None
+        assert parse_ts("not-a-date") is None
+        assert parse_ts(None) is None
+        assert parse_ts("") is None
 
 
 # --- Loaders ---
@@ -645,3 +645,48 @@ class TestRunAnalysis:
                 "by_source", "projects",
             }
             assert set(result.keys()) == expected_keys
+
+    def test_same_result_before_and_after_rotation(self, tmp_path, monkeypatch):
+        """analyze.py must give the identical answer before and after
+        maintain.rotate_events moves the log into an archive."""
+        import maintain
+
+        monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
+        now = datetime.now(timezone.utc)
+        events_file = tmp_path / "events.jsonl"
+        events = []
+        for i in range(1, 5):
+            events.append({
+                "v": 1, "id": f"old-sess-{i}",
+                "ts": (now - timedelta(days=30, hours=i)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "event": "PostToolUse", "tool": "Read",
+                "project": "/proj/a", "error": None, "source": "claude-code",
+            })
+        for i in range(1, 4):
+            events.append({
+                "v": 1, "id": f"new-sess-{i}",
+                "ts": (now - timedelta(days=2, hours=i)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "event": "ToolUse", "tool": "Edit", "session": "new-sess",
+                "project": "/proj/a", "error": None, "source": "claude-code",
+            })
+        events_file.write_text("\n".join(json.dumps(e) for e in events) + "\n")
+
+        since = now - timedelta(days=90)
+        with patch("analyze.EVENTS_FILE", events_file):
+            before = run_analysis(since=since, tz=timezone.utc)
+            maintain.rotate_events(tmp_path)
+            assert not events_file.exists(), "rotation must have moved the log"
+            after = run_analysis(since=since, tz=timezone.utc)
+
+        before.pop("generated")
+        after.pop("generated")
+        assert after == before
+        assert after["event_count"] == 7
+
+    def test_timezone_naive_timestamp_counts_as_utc(self, tmp_path):
+        events_file = tmp_path / "events.jsonl"
+        events_file.write_text(json.dumps({
+            "id": "s-1", "ts": "2026-02-01T00:00:00", "event": "PostToolUse", "tool": "Read",
+        }) + "\n")
+        with patch("analyze.EVENTS_FILE", events_file):
+            assert len(load_all_events(since=datetime(2026, 1, 1, tzinfo=timezone.utc))) == 1

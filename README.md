@@ -47,7 +47,7 @@ Rig audit mode: joins your usage data against every registered MCP server and en
 
 ### Proactive digest
 
-You don't have to remember to run `/tool-time`. On SessionEnd the pipeline refreshes stats and writes a one-to-two-line digest (`maintain.py`); on SessionStart the hook surfaces it as session context — but only when something is notable (pipeline broken, error-rate spike, several unused servers). Healthy rig = silent digest.
+You don't have to remember to run `/tool-time`. On SessionEnd the hook returns immediately and detaches one background pipeline that refreshes stats (`summarize.py`), rotates an oversized log into archives, and writes a one-to-two-line digest (`maintain.py`); on SessionStart the hook surfaces it as session context — only when something is notable (pipeline broken, maintenance stalled, error-rate spike, several unused servers). Healthy rig = silent digest.
 
 ## How it works
 
@@ -55,9 +55,10 @@ You don't have to remember to run `/tool-time`. On SessionEnd the pipeline refre
 hooks (PreToolUse, PostToolUse, SessionStart, SessionEnd)
   │
   ▼
-~/.claude/tool-time/events.jsonl    ← one JSONL line per event
+~/.claude/tool-time/events.jsonl    ← live JSONL log
+  │  (+ events-segment-*)           ← rotated segments, read via event_log.py
   │
-  ├──▶ summarize.py                 ← pure data aggregation (7-day window, per-project)
+  ├──▶ summarize.py (detached)      ← streaming 7-day per-project aggregation
   │      │
   │      ▼
   │    ~/.claude/tool-time/stats.json   ← calls, errors, rejections, last_used per tool
@@ -69,12 +70,12 @@ hooks (PreToolUse, PostToolUse, SessionStart, SessionEnd)
   │             ▼
   │           Cloudflare Worker + D1    ← community dashboard
   │
-  ├──▶ rig.py (on demand)           ← joins usage × MCP/plugin registrations × ps → rig.json
+  ├──▶ analyze.py / rig.py (demand) ← read the whole log → analysis.json / rig.json
   │
-  └──▶ maintain.py (SessionEnd)     ← log rotation, seq GC, writes digest.txt
+  └──▶ maintain.py (detached)       ← digest.txt, log rotation, seq/tmp GC
          │
          ▼
-       digest.txt ──▶ SessionStart hook surfaces it (only when notable)
+       digest.txt ──▶ SessionStart surfaces it (or warns if maintenance hasn't run)
 ```
 
 `summarize.py` and `rig.py` are pure data preparation: no opinions, no thresholds. The agent does the analysis. This split keeps the data pipeline honest and the recommendations adaptable.

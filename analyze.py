@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """tool-time deep analytics engine.
 
-Reads all events from ~/.claude/tool-time/events.jsonl and produces
-a rich analysis.json with session classification, tool chains, trends,
-time patterns, and source comparison. Runs on-demand (not on every
-SessionEnd like summarize.py).
+Streams all events (live log and archives, via event_log.py) and produces a rich analysis.json with session classification,
+tool chains, trends, time patterns, and source comparison. Runs on-demand (not on
+every SessionEnd like summarize.py).
 
 Design doc: docs/plans/2026-02-14-deep-analytics-engine-design.md
 """
@@ -18,6 +17,8 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+from event_log import iter_events, parse_ts
 
 DATA_DIR = Path.home() / ".claude" / "tool-time"
 EVENTS_FILE = DATA_DIR / "events.jsonl"
@@ -138,18 +139,6 @@ def prefer_transcript_events(events: list[dict]) -> list[dict]:
     ]
 
 
-def parse_timestamp(ts_raw: Any) -> datetime | None:
-    """Parse timestamp from either ISO string or numeric ms."""
-    try:
-        if isinstance(ts_raw, (int, float)):
-            return datetime.fromtimestamp(ts_raw / 1000, tz=timezone.utc)
-        if isinstance(ts_raw, str) and ts_raw:
-            return datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
-    except (ValueError, OSError, OverflowError):
-        pass
-    return None
-
-
 # --- Loaders ---
 
 def load_all_events(
@@ -158,29 +147,19 @@ def load_all_events(
     project: str | None = None,
     source: str | None = None,
 ) -> list[dict]:
-    """Load events from events.jsonl with optional filters.
+    """Load events from the live log and archives with optional filters.
 
     All timestamps are normalized to timezone-aware UTC datetime objects
     stored as event["_ts"] for internal use.
     """
-    if not EVENTS_FILE.exists():
-        return []
-
     events: list[dict] = []
-    for line in EVENTS_FILE.read_text().splitlines():
-        if not line.strip():
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-
+    for event in iter_events(EVENTS_FILE, since=since):
         # Must have an id
         if not event.get("id"):
             continue
 
         # Parse timestamp
-        ts = parse_timestamp(event.get("ts"))
+        ts = parse_ts(event.get("ts"))
         if ts is None:
             continue
         event["_ts"] = ts

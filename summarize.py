@@ -15,6 +15,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from event_log import iter_events, parse_ts
+
 DATA_DIR = Path.home() / ".claude" / "tool-time"
 EVENTS_FILE = DATA_DIR / "events.jsonl"
 STATS_FILE = DATA_DIR / "stats.json"
@@ -32,19 +34,9 @@ USER_REJECTION_PREFIXES = (
 
 def is_user_rejection(error: str | None) -> bool:
     """Check if an error is a user rejection rather than a tool failure."""
-    if not error:
+    if not isinstance(error, str):
         return False
     return any(error.startswith(prefix) for prefix in USER_REJECTION_PREFIXES)
-
-
-def parse_event_ts(ts_raw: str | None) -> datetime | None:
-    """Parse an event timestamp, returning None if missing or malformed."""
-    if not ts_raw:
-        return None
-    try:
-        return datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
-    except ValueError:
-        return None
 
 
 def session_of(event: dict[str, Any]) -> str:
@@ -86,24 +78,31 @@ def load_events(
     days: int = LOOKBACK_DAYS,
     project: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Load recent events, optionally filtered by project path."""
-    if not EVENTS_FILE.exists():
-        return []
+    """Stream recent events, optionally filtered by project path.
+
+    Lines that cannot match `project` are skipped before JSON parsing: the path
+    appears as raw UTF-8 (jq) or \\u escapes (Python). Lines with any other
+    escape are parsed, and the exact checks run after parsing.
+    """
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+
+    accept = None
+    if project:
+        needles = {
+            json.dumps(project, ensure_ascii=ascii_only).encode()
+            for ascii_only in (False, True)
+        } | {b"\\u", b"\\/"}
+
+        def accept(raw_line: bytes) -> bool:
+            return any(needle in raw_line for needle in needles)
+
     events: list[dict[str, Any]] = []
-    for line in EVENTS_FILE.read_text().splitlines():
-        if not line.strip():
+    for ev in iter_events(EVENTS_FILE, since=cutoff, accept=accept):
+        if project and ev.get("project") != project:
             continue
-        try:
-            ev = json.loads(line)
-            # Filter by project after parse (correctness over micro-optimization)
-            if project and ev.get("project") != project:
-                continue
-            ts = datetime.fromisoformat(ev["ts"].replace("Z", "+00:00"))
-            if ts >= cutoff:
-                events.append(ev)
-        except (json.JSONDecodeError, KeyError):
-            continue
+        ts = parse_ts(ev.get("ts"))
+        if ts is not None and ts >= cutoff:
+            events.append(ev)
     return prefer_transcript_events(events)
 
 
@@ -202,7 +201,7 @@ def compute_tool_statistics(events: list[dict[str, Any]]) -> dict[str, Any]:
             session_id = session_of(ev)
             session_file_ops[session_id].append((tool, file_path))
 
-            ts = parse_event_ts(ev.get("ts"))
+            ts = parse_ts(ev.get("ts"))
             if ts is not None and (tool not in tool_last_used or ts > tool_last_used[tool]):
                 tool_last_used[tool] = ts
 

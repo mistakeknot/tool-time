@@ -50,8 +50,16 @@ mkdir -p "$DATA_DIR"
 echo '{"stale_marker":"true","tools":{}}' > "$DATA_DIR/stats.json"
 STALE_HASH=$(sha256sum "$DATA_DIR/stats.json" | cut -d' ' -f1)
 
-# Fire SessionEnd
+# Fire SessionEnd (detached background pipeline)
 echo "{\"hook_event_name\":\"SessionEnd\",\"session_id\":\"$SESSION_ID\",\"cwd\":\"$TEST_DIR\"}" | bash "$HOOK_SCRIPT"
+
+# Poll with a bounded wait for the detached summarize.py to rewrite stats.json
+for _ in $(seq 1 50); do
+    if [[ -f "$DATA_DIR/stats.json" ]] && [[ "$(sha256sum "$DATA_DIR/stats.json" | cut -d' ' -f1)" != "$STALE_HASH" ]]; then
+        break
+    fi
+    sleep 0.1
+done
 
 # stats.json must have been rewritten (hash changed)
 assert_file "stats.json exists after SessionEnd" "$DATA_DIR/stats.json"
@@ -128,7 +136,7 @@ echo "=== Group 6: summarize.py failure must NOT skip maintenance (digest tripwi
 # summarize.py success.
 MARKER_DIR="$TEST_DIR/markers"
 mkdir -p "$MARKER_DIR" "$TEST_DIR/bin"
-REAL_PYTHON3=$(command -v python3)
+REAL_PYTHON3=$(python3 -c 'import sys; print(sys.executable)')
 export MARKER_DIR REAL_PYTHON3
 
 # python3 shim: summarize.py fails; maintain.py/upload.py drop invocation markers
@@ -151,7 +159,11 @@ touch -t "$OLD_TS" "$DATA_DIR/.seq-orphan-after-failure"
 rm -f "$DATA_DIR/stats.json"
 echo '{"hook_event_name":"SessionEnd","session_id":"fail-session","cwd":"/tmp"}' \
   | PATH="$TEST_DIR/bin:$PATH" bash "$HOOK_SCRIPT"
-sleep 1  # let any (wrongly) backgrounded upload land before asserting
+# Poll with a bounded wait for the detached pipeline to reach maintain.py
+for _ in $(seq 1 50); do
+    [[ -f "$MARKER_DIR/maintain.invoked" ]] && break
+    sleep 0.1
+done
 
 assert_file "summarize.py was invoked (and failed)" "$MARKER_DIR/summarize.invoked"
 assert_no_file "stats.json not written by failing summarize" "$DATA_DIR/stats.json"
@@ -217,6 +229,107 @@ for manifest in hooks/hooks.json kimi.plugin.json; do
     REFS=$(grep -ci 'interspect' "$PLUGIN_ROOT/$manifest" || true)
     assert_eq "$manifest does not mention Interspect" "$REFS" "0"
 done
+
+echo ""
+echo "=== Group 9: SessionEnd returns in under 2s even if summarize.py sleeps 20s ==="
+SLOW_BIN="$TEST_DIR/slow_bin"
+SLOW_PID_FILE="$TEST_DIR/slow_summarize.pid"
+mkdir -p "$SLOW_BIN"
+REAL_PYTHON3=$(python3 -c 'import sys; print(sys.executable)')
+export SLOW_PID_FILE REAL_PYTHON3
+cat > "$SLOW_BIN/python3" <<'SHIM'
+#!/usr/bin/env bash
+case "$1" in
+  */summarize.py) echo $$ > "$SLOW_PID_FILE"; exec sleep 20 ;;
+  */maintain.py|*/upload.py|*/backfill.py|*/edit_stats.py) exit 0 ;;
+  *) exec "$REAL_PYTHON3" "$@" ;;
+esac
+SHIM
+chmod +x "$SLOW_BIN/python3"
+
+T0=$("$REAL_PYTHON3" -c 'import time; print(int(time.monotonic()*1000))')
+echo '{"hook_event_name":"SessionEnd","session_id":"slow-session","cwd":"/tmp"}' \
+  | PATH="$SLOW_BIN:$PATH" bash "$HOOK_SCRIPT"
+T1=$("$REAL_PYTHON3" -c 'import time; print(int(time.monotonic()*1000))')
+ELAPSED_MS=$((T1 - T0))
+
+# Clean up the sleeping stub so it does not linger after the test
+if [[ -f "$SLOW_PID_FILE" ]]; then
+    kill "$(cat "$SLOW_PID_FILE")" 2>/dev/null || true
+fi
+
+if [[ "$ELAPSED_MS" -lt 2000 ]]; then
+    echo "  PASS: SessionEnd returned fast (${ELAPSED_MS}ms < 2000ms)"
+    ((PASS++)) || true
+else
+    echo "  FAIL: SessionEnd blocked on slow summarize.py (${ELAPSED_MS}ms >= 2000ms)"
+    ((FAIL++)) || true
+fi
+
+echo ""
+echo "=== Group 10: detached job survives killing the hook's whole process group ==="
+PG_BIN="$TEST_DIR/pg_bin"
+PG_MARKERS="$TEST_DIR/pg_markers"
+mkdir -p "$PG_BIN" "$PG_MARKERS"
+export PG_MARKERS REAL_PYTHON3
+cat > "$PG_BIN/python3" <<'SHIM'
+#!/usr/bin/env bash
+case "$1" in
+  */summarize.py)
+    touch "$PG_MARKERS/summarize.started"
+    sleep 0.5
+    touch "$PG_MARKERS/summarize.finished"
+    exit 0
+    ;;
+  */maintain.py)
+    touch "$PG_MARKERS/maintain.finished"
+    exit 0
+    ;;
+  */upload.py|*/backfill.py|*/edit_stats.py) exit 0 ;;
+  *) exec "$REAL_PYTHON3" "$@" ;;
+esac
+SHIM
+chmod +x "$PG_BIN/python3"
+
+# Run hook.sh inside a dedicated process group, wait until the background job
+# starts, SIGKILL the entire hook process group, then verify the detached job
+# still runs to completion.
+"$REAL_PYTHON3" - "$HOOK_SCRIPT" "$PG_BIN:$PATH" "$PG_MARKERS" <<'PY'
+import os, signal, subprocess, sys, time
+from pathlib import Path
+
+hook_script, path_env, markers_dir = sys.argv[1], sys.argv[2], Path(sys.argv[3])
+env = dict(os.environ, PATH=path_env)
+proc = subprocess.Popen(
+    [
+        "bash", "-c",
+        'printf \'{"hook_event_name":"SessionEnd","session_id":"pg-test","cwd":"/tmp"}\' '
+        '| bash "$1"; sleep 10',
+        "_", hook_script,
+    ],
+    env=env,
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    start_new_session=True,
+)
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline and not (markers_dir / "summarize.started").exists():
+    time.sleep(0.05)
+try:
+    os.killpg(proc.pid, signal.SIGKILL)
+except ProcessLookupError:
+    pass
+proc.wait(timeout=5)
+PY
+
+# Poll up to 5s for the detached job to finish both summarize.py and maintain.py
+for _ in $(seq 1 50); do
+    [[ -f "$PG_MARKERS/maintain.finished" ]] && break
+    sleep 0.1
+done
+assert_file "detached summarize.py finished after hook process group killed" "$PG_MARKERS/summarize.finished"
+assert_file "detached maintain.py finished after hook process group killed" "$PG_MARKERS/maintain.finished"
 
 echo ""
 echo "─────────────────────────"

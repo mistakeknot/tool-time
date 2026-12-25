@@ -50,12 +50,22 @@ assert_file "orphan seq file staged" "$DATA_DIR/.seq-orphan-session"
 
 echo '{"hook_event_name":"SessionEnd","session_id":"ending-session","cwd":"/tmp"}' | bash "$HOOK_SCRIPT"
 
+# Ending session's own seq is removed synchronously in the foreground
+assert_no_file "ending session's own seq removed" "$DATA_DIR/.seq-ending-session"
+
+# Poll with a bounded wait for the detached pipeline (summarize + seq GC + maintain)
+for _ in $(seq 1 50); do
+    if [[ -f "$DATA_DIR/stats.json" && ! -f "$DATA_DIR/.seq-orphan-session" ]]; then
+        break
+    fi
+    sleep 0.1
+done
+
 # GC runs unconditionally on SessionEnd; summarize.py also runs there —
 # stats.json proves the SessionEnd branch executed
 assert_file "summarize ran (SessionEnd branch executed)" "$DATA_DIR/stats.json"
 assert_no_file "orphan seq (>7 days old) deleted by GC" "$DATA_DIR/.seq-orphan-session"
 assert_file "fresh seq from another live session survives" "$DATA_DIR/.seq-fresh-session"
-assert_no_file "ending session's own seq removed" "$DATA_DIR/.seq-ending-session"
 
 echo ""
 echo "─────────────────────────"

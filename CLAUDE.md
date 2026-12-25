@@ -85,33 +85,55 @@ Two invariants hold this together, and both fail silently if broken:
 Prefer `session_of(event)` over parsing the id. The `session` field is
 authoritative; id surgery is a fallback for hook events only.
 
-Backfill runs from the SessionEnd hook, backgrounded, at most once per 6h
-(`--days 2`, ~5s over ~450 transcripts). A session that just ended may not be
-parsed until the next run; that lag is immaterial against a 7-day window and
+SessionEnd detaches ONE background pipeline in its own session (`start_new_session=True`,
+so it survives both fast hook exit and a hook-timeout process-group kill) that runs
+sequentially: `summarize.py`, `upload.py` (only on summarize success), `.seq-*` GC,
+`maintain.py` (always), `backfill.py --days 2 --quiet` (at most once per 6h), and
+`edit_stats.py --days 7` (once its output is a day old). A session that just ended may not be
+parsed by backfill until the next run; that lag is immaterial against a 7-day window and
 never double-counts.
 
-**Backfill and rotation share `.rotate.lock`.** `rotate_events()` rewrites
-events.jsonl read-filter-replace, and its docstring accepts the resulting
-loss window as bounded — which was true when hook.sh was the only appender
-(one line, microseconds) and false once backfill appended ~50k lines over
-seconds from the same SessionEnd. Backfill now takes the lock, covering
-`load_existing_ids()` as well as the writes, and declines rather than writing
-into a file being rewritten. If you add a third writer, it takes the lock too.
+**Rotation renames, it never rewrites.** Once `events.jsonl` exceeds
+`ROTATE_SIZE_BYTES`, `maintain.py` renames it to `events-segment-<UTC stamp>.jsonl` and
+the next append creates a new file. A segment is gzipped an hour later, when no append
+can still be on its way into it, and the plain file is removed only once its `.gz` is
+safely on disk. So hook.sh needs no lock, and a kill at any step loses and repeats
+nothing. Do not go back to filtering or moving lines: rewriting a live file loses them.
 
-**The digest reports when measurement stops.** Every tripwire skips a tool
-whose `errors` is None, which is correct — but applied to all tools it makes
+Archives are never deleted. Anything that counts goes through `event_log.iter_events()`,
+which reads them plus `events.jsonl` and, given `since`, skips segments rotated before
+then. Never count from `events.jsonl` alone: it may be minutes old. Timestamps go
+through `event_log.parse_ts()`, never a parser of your own.
+
+The `events-archive-*.jsonl.gz` files of versions before 0.4.5 stay on disk unread, as
+they always were. Those versions could record an archived call again, or under another
+id, so counting them would inflate every report.
+
+**Downgrading below 0.4.5** loses no data, but older versions neither read the segments
+nor check them for duplicates: their backfill records archived calls a second time.
+
+**Backfill and rotation share `.rotate.lock`.** Backfill's duplicate check reads the log
+once, so no rotation or second backfill may run beside it. Rotation skips quietly when
+the lock is taken. With `--days`, backfill considers only events from that window (at
+least `MIN_WINDOW_DAYS`); run it without `--days` for older ones. A third writer that
+dedupes takes the lock too.
+
+**The digest reports when measurement or maintenance stops.** Every tripwire skips a
+tool whose `errors` is None, which is correct — but applied to all tools it makes
 a dead backfill indistinguishable from a clean run. The measurement-down
 tripwire fires on that silence (0 error-observable calls above
 `UNMEASURED_MIN_CALLS`). Any digest line quoting a rate must also name its
 denominator; `test_maintain.py::TestDigestRateAlwaysNamesDenominator`
-enforces it.
+enforces it. Separately, `hooks/hook.sh` SessionStart warns if `events.jsonl` was
+modified within 24h while `digest.txt` is stale (>48h) or missing (with `events.jsonl`
+>1 MB so fresh installs stay silent), catching a dead background pipeline.
 
 ## Design Decisions (Do Not Re-Ask)
 - Agent analyzes data, not hardcoded heuristics
 - summarize.py is pure data preparation — no opinions or thresholds
 - An unmeasured population reports None, never 0 (see Error Measurement)
 - Session-scoped edit-without-read detection (resets per session ID)
-- Post-parse project filtering (correctness over string matching)
+- Cheap streaming pre-filter + exact post-parse project/time filtering (only matching events are held in memory)
 - Use `uv` for running tests, not pip
 - No CLI flags (always uses CWD project, 7-day window)
 - Separate tables for ecosystem data (skill_stats, mcp_server_stats, plugin_usage_aggregate)
