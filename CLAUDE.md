@@ -89,28 +89,26 @@ SessionEnd detaches ONE background pipeline in its own session (`start_new_sessi
 so it survives both fast hook exit and a hook-timeout process-group kill) that runs
 sequentially: `summarize.py`, `upload.py` (only on summarize success), `.seq-*` GC,
 `maintain.py` (always), `backfill.py --days 2 --quiet` (at most once per 6h), and
-`edit_stats.py --days 7` (at most once per 24h). A session that just ended may not be
+`edit_stats.py --days 7` (once its output is a day old). A session that just ended may not be
 parsed by backfill until the next run; that lag is immaterial against a 7-day window and
 never double-counts.
 
-**Small active log, full history in archives.** `maintain.py` stream-rotates
-`events.jsonl` once it exceeds `ROTATE_SIZE_BYTES` (at most once per 24h via
-`.rotate-last`, written only after a pass completes), keeping `ACTIVE_DAYS` (10 days;
-stats need 7) in `events.jsonl` and moving older/malformed lines to
-`events-archive-*.jsonl.gz` without ever deleting archives. Rotation catches up lines
-appended by `hook.sh` during the pass (shrinking the race window to milliseconds) and
-stages each archive under `.pending` before replacing `events.jsonl` so a kill at any
-point neither loses nor duplicates lines. `event_log.py` streams archives +
-`events.jsonl` for `analyze.py`, `rig.py`, and full-history `backfill.py`;
-`summarize.py` streams only `events.jsonl`.
+**Rotation renames, it never rewrites.** Once `events.jsonl` exceeds
+`ROTATE_SIZE_BYTES`, `maintain.py` renames it to `events-archive-<UTC stamp>.jsonl` and
+the next append creates a new file. A segment is gzipped an hour later, when no append
+can still be on its way into it, and the plain file is removed only once its `.gz` is
+safely on disk. So hook.sh needs no lock, and a kill at any step loses and repeats
+nothing. Do not go back to filtering or moving lines: rewriting a live file loses them.
 
-**Backfill and rotation share `.rotate.lock`.** Backfill takes the lock across
-`load_existing_ids()` and writes, declining rather than racing a rewrite; rotation
-takes it non-blockingly and skips quietly without writing `.rotate-last` when backfill
-(including a separate daily timer) holds it. With `--days`, backfill skips events older
-than `ACTIVE_DAYS` so long-running transcripts never re-append archived history;
-without `--days`, it streams IDs from archives too. If you add a third writer, it takes
-the lock too.
+Archives are never deleted. Every reader goes through `event_log.iter_event_lines()`,
+which reads them plus `events.jsonl` and, given `since`, skips segments rotated before
+then. Never read `events.jsonl` alone: it may be minutes old.
+
+**Backfill and rotation share `.rotate.lock`.** Backfill's duplicate check reads the log
+once, so no rotation or second backfill may run beside it. Rotation skips quietly when
+the lock is taken. With `--days`, backfill considers only events from that window (at
+least `MIN_WINDOW_DAYS`); run it without `--days` for older ones. A third writer that
+dedupes takes the lock too.
 
 **The digest reports when measurement or maintenance stops.** Every tripwire skips a
 tool whose `errors` is None, which is correct — but applied to all tools it makes

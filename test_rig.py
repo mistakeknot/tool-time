@@ -562,7 +562,7 @@ class TestGracefulDegradation:
 class TestRotationContinuity:
     def test_same_result_before_and_after_rotation(self, rig_env, monkeypatch, capsys):
         """rig.py must produce the same result before and after
-        maintain.rotate_events moves >ACTIVE_DAYS events into archives."""
+        maintain.rotate_events moves the log into an archive."""
         import maintain
 
         tmp_path = rig_env
@@ -573,9 +573,17 @@ class TestRotationContinuity:
 
         before = _run_and_read(data_dir, capsys)
         maintain.rotate_events(data_dir)
-        assert list(data_dir.glob("events-archive-*.jsonl.gz")), "expected archive after rotation"
+        assert not (data_dir / "events.jsonl").exists(), "rotation must have moved the log"
         after = _run_and_read(data_dir, capsys)
 
         before["meta"].pop("generated")
         after["meta"].pop("generated")
         assert after == before
+
+    def test_timezone_naive_timestamp_does_not_crash(self, rig_env, capsys):
+        data_dir = rig_env / "tool-time"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        (data_dir / "events.jsonl").write_text(json.dumps({
+            "id": "s-1", "ts": "2026-02-01T00:00:00", "event": "PostToolUse", "tool": "Read",
+        }) + "\n")
+        assert _run_and_read(data_dir, capsys)["meta"]["events_scanned"] == 1

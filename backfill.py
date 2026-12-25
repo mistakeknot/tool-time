@@ -3,9 +3,9 @@
 
 Parses Claude Code, Codex CLI, and OpenClaw transcripts and appends unified
 events to ~/.claude/tool-time/events.jsonl. Safe to re-run — deduplicates by
-event ID (streaming existing IDs from events.jsonl, plus completed gzip
-archives on full-history runs; with --days, skips events older than
-ACTIVE_DAYS so already-archived history is never re-appended).
+event ID against the live log and the archives. With --days, only events
+newer than that window (at least MIN_WINDOW_DAYS) are considered, so the
+archives that could hold their IDs are few.
 
 This is the ONLY path that puts error-observable events (`event: "ToolUse"`)
 into events.jsonl. Transcripts carry an explicit `is_error` flag per
@@ -27,7 +27,7 @@ try:
 except ImportError:  # non-POSIX
     fcntl = None  # type: ignore[assignment]
 
-from event_log import ACTIVE_DAYS, iter_event_lines
+from event_log import iter_event_lines
 from parsers import (
     find_claude_code_sessions,
     find_codex_sessions,
@@ -41,29 +41,29 @@ DATA_DIR = Path.home() / ".claude" / "tool-time"
 EVENTS_FILE = DATA_DIR / "events.jsonl"
 LOCK_FILE = DATA_DIR / ".rotate.lock"
 LOCK_TIMEOUT_SECS = 30
+# With --days, a transcript touched today can still be days old. Look back at
+# least this far for events that were never recorded.
+MIN_WINDOW_DAYS = 10
 
 
 class RotationBusy(Exception):
-    """maintain.py is rewriting events.jsonl; writing now would be lost."""
+    """maintain.py is rotating the log, or another backfill is running."""
 
 
 def acquire_rotate_lock(timeout: float | None = None) -> int | None:
     """Take maintain.py's rotation lock for the duration of our appends.
 
-    rotate_events() rewrites events.jsonl read-filter-replace, so anything
-    appended between its read and its os.replace is lost. That was an
-    accepted, bounded risk while hook.sh was the only appender — one line,
-    microseconds. This module appends tens of thousands of lines over
-    seconds, which overlaps essentially the whole rewrite.
-
-    rotate_events takes this same lock LOCK_EX|LOCK_NB and skips silently
-    when it cannot get it, so holding it here costs at most one deferred
-    rotation. We block rather than skip, because rotation is short.
+    The duplicate check reads the live log and the archives once, up front. It
+    stays valid only while no other backfill appends and no rotation moves
+    files. rotate_events takes this same lock LOCK_EX|LOCK_NB and skips
+    silently when it cannot get it, so holding it costs at most one deferred
+    rotation. hook.sh appends without it, which is safe: its ids never collide
+    with ours.
 
     Returns the fd to close (releasing the lock), or None if locking is
     unavailable on this platform. Raises RotationBusy on timeout: backfill
-    is idempotent and re-runs within hours, so writing anyway — into a file
-    being rewritten — is strictly worse than not writing.
+    is idempotent and re-runs within hours, so not writing is better than
+    risking duplicates.
     """
     # Read the module constants at call time, not as parameter defaults:
     # a default binds at def time, so overriding LOCK_TIMEOUT_SECS (in a
@@ -101,33 +101,25 @@ def _parse_event_ts(ts_raw: object) -> datetime | None:
     return None
 
 
-def load_existing_ids(
-    *,
-    include_archives: bool = True,
-    since: datetime | None = None,
-) -> set[str]:
-    """Stream existing ToolUse event IDs to avoid duplicates.
+def _unreadable(path: Path, exc: Exception) -> None:
+    raise RuntimeError(f"cannot read {path.name}: {exc}")
+
+
+def load_existing_ids(since: datetime | None = None) -> set[str]:
+    """IDs of recorded ToolUse events, live and archived, from `since` on.
 
     Only ids this module could have written are worth holding: hook ids live
     in a different namespace (`<uuid>-<int>` vs this module's `<uuid>-t<int>`)
-    and can never collide, so skipping non-ToolUse lines avoids both JSON
-    parsing and set bloat.
-
-    With `include_archives=True` (full-history backfill), completed gzip
-    archives are streamed as well so rotated events are never duplicated.
+    and can never collide, so keeping them would just inflate the set. Raises
+    if a file cannot be read: a partial set would let duplicates in.
     """
     ids: set[str] = set()
-    for line in iter_event_lines(
-        EVENTS_FILE.parent,
-        since=since,
-        include_archives=include_archives,
-        events_file=EVENTS_FILE,
-    ):
-        if not line or ('"ToolUse"' not in line and "\\u" not in line):
+    for line in iter_event_lines(EVENTS_FILE, since=since, on_error=_unreadable):
+        if b'"ToolUse"' not in line and b"\\u" not in line:
             continue
         try:
             event = json.loads(line)
-        except json.JSONDecodeError:
+        except ValueError:
             continue
         if not isinstance(event, dict) or event.get("event") != "ToolUse":
             continue
@@ -179,40 +171,41 @@ def main() -> None:
 
     new_events = 0
     skipped = 0
+    too_old = 0
     failures = 0
     tools: Counter[str] = Counter()
     by_source: Counter[str] = Counter()
     with_error = 0
 
-    # The lock must cover load_existing_ids() as well as the appends. A
-    # rotation landing between the two would archive ids we still hold,
-    # and we would skip those events as duplicates against a file that no
-    # longer contains them. Parsing stays inside the lock so events stream
-    # directly to disk in bounded memory rather than buffering full history.
+    # The lock must cover load_existing_ids() as well as the appends (see
+    # acquire_rotate_lock). Parsing stays inside it so events stream to disk
+    # instead of being held in memory.
     try:
         lock_fd = acquire_rotate_lock()
     except RotationBusy as e:
         print(f"backfill skipped: {e}", file=sys.stderr)
         return
 
-    # With --days, skip events older than ACTIVE_DAYS so long-running
-    # transcripts whose old events were already archived are never re-appended.
-    # Without --days (full history), load existing IDs from archives too.
+    # An event at or after min_ts was recorded after min_ts too, so its id can
+    # only be in the files load_existing_ids(min_ts) reads. Older or undated
+    # events could be archived anywhere: only a full run looks for those.
     min_ts: datetime | None = None
     if args.days is not None:
-        min_ts = datetime.now(timezone.utc) - timedelta(days=ACTIVE_DAYS)
-        existing_ids = load_existing_ids(
-            include_archives=False,
-            since=min_ts - timedelta(hours=1),
-        )
-    else:
-        existing_ids = load_existing_ids(include_archives=True)
+        window = timedelta(days=max(args.days, MIN_WINDOW_DAYS))
+        min_ts = datetime.now(timezone.utc) - window
+    try:
+        existing_ids = load_existing_ids(min_ts)
+    except (OSError, RuntimeError) as e:
+        print(f"backfill skipped: {e}", file=sys.stderr)
+        if lock_fd is not None:
+            os.close(lock_fd)
+        return
 
     # O_APPEND + one write() per line. hooks/hook.sh appends to this same file
     # concurrently; a buffered multi-line flush can interleave with its writes
     # and tear a line. Each line here is well under PIPE_BUF, and O_APPEND
     # makes the offset update atomic, so writes cannot overlap.
-    fd = os.open(EVENTS_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    fd = os.open(EVENTS_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     try:
         for name, paths, parse in sources:
             for path in paths:
@@ -220,8 +213,8 @@ def main() -> None:
                     for event in parse(path):
                         if min_ts is not None:
                             ev_ts = _parse_event_ts(event.get("ts"))
-                            if ev_ts is not None and ev_ts < min_ts:
-                                skipped += 1
+                            if ev_ts is None or ev_ts < min_ts:
+                                too_old += 1
                                 continue
                         eid = str(event.get("id") or "")
                         if eid and eid in existing_ids:
@@ -245,6 +238,8 @@ def main() -> None:
     say("\nBackfill complete:")
     say(f"  {new_events} new events written")
     say(f"  {skipped} duplicates skipped")
+    if too_old:
+        say(f"  {too_old} older than the --days window skipped (run without --days for those)")
     say(f"  {with_error} carried a tool error")
     if failures:
         say(f"  {failures} sessions failed to parse")

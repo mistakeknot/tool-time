@@ -231,6 +231,16 @@ class TestLoadEvents:
         assert got_all == reference_load(days=7, project=None)
         assert {e["id"] for e in got_all} == {"s1-1", "s2-t1", "s3-1", "s4-1", "s6-1"}
 
+        # Same answer once the log is rotated, plain and then compressed
+        import maintain
+        for quiet_secs in (3600, 0):
+            with mock.patch("maintain.ROTATE_SIZE_BYTES", 0), \
+                 mock.patch("maintain.QUIET_SECS", quiet_secs), \
+                 mock.patch("summarize.EVENTS_FILE", events_file):
+                maintain.rotate_events(tmp_path)
+                assert not events_file.exists()
+                assert load_events(days=7, project=proj) == got_proj
+
     def test_load_events_streams_instead_of_read_text(self, tmp_path):
         """load_events must stream the file rather than loading it whole via read_text."""
         events_file = tmp_path / "events.jsonl"

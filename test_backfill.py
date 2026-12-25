@@ -11,6 +11,8 @@ import json
 import os
 import subprocess
 import sys
+
+import pytest
 from pathlib import Path
 
 from parsers import parse_claude_code
@@ -300,13 +302,13 @@ def test_rotation_defers_while_backfill_holds_the_lock(tmp_path, monkeypatch):
     finally:
         os.close(lock_fd)
 
-    assert events.read_text() == before, "rotation rewrote the file mid-append"
-    assert not list(tmp_path.glob("events-archive-*.jsonl.gz"))
+    assert events.read_text() == before, "rotation moved the file mid-backfill"
+    assert not list(tmp_path.glob("events-archive-*"))
 
     # ...and once the lock is free, it does rotate — otherwise the assertion
     # above would pass for the wrong reason (e.g. nothing was old enough).
     maintain.rotate_events(tmp_path)
-    assert list(tmp_path.glob("events-archive-*.jsonl.gz")), (
+    assert list(tmp_path.glob("events-archive-*.jsonl")), (
         "control failed: rotation never archives, so the skip proved nothing"
     )
 
@@ -349,81 +351,81 @@ def _write_dated_transcript(
     return p
 
 
-def test_backfill_days_after_rotation_adds_no_duplicates(tmp_path, monkeypatch):
-    """A long-running transcript modified today still contains events older
-    than ACTIVE_DAYS that were already rotated into an archive. Running
-    backfill --days 2 must skip those old events and never re-append them."""
+@pytest.fixture
+def log(tmp_path, monkeypatch):
+    """A temporary log with one transcript holding a 20-day-old and a
+    1-day-old event. Returns run(*argv) -> sorted ids of every recorded line."""
     from datetime import datetime, timedelta, timezone
     import backfill
+    import event_log
     import maintain
 
     now = datetime.now(timezone.utc)
-    old_ts = (now - timedelta(days=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    recent_ts = (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    events_file = tmp_path / "events.jsonl"
+    ts = [(now - timedelta(days=d)).strftime("%Y-%m-%dT%H:%M:%SZ") for d in (20, 1)]
     monkeypatch.setattr(backfill, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(backfill, "EVENTS_FILE", events_file)
+    monkeypatch.setattr(backfill, "EVENTS_FILE", tmp_path / "events.jsonl")
     monkeypatch.setattr(backfill, "LOCK_FILE", tmp_path / ".rotate.lock")
     monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
-
-    t = _write_dated_transcript(tmp_path, "long-sess", [
-        ("Read", "/old.py", old_ts),
-        ("Edit", "/new.py", recent_ts),
+    t = _write_dated_transcript(tmp_path, "sess", [
+        ("Read", "/old.py", ts[0]), ("Edit", "/new.py", ts[1]),
     ])
     monkeypatch.setattr(backfill, "find_claude_code_sessions", lambda: [t])
     monkeypatch.setattr(backfill, "find_codex_sessions", lambda: [])
     monkeypatch.setattr(backfill, "find_openclaw_sessions", lambda: [])
 
-    # Full initial backfill writes both events
-    monkeypatch.setattr(sys, "argv", ["backfill.py", "--quiet"])
-    backfill.main()
-    assert len(events_file.read_text().splitlines()) == 2
+    def run(*argv):
+        monkeypatch.setattr(sys, "argv", ["backfill.py", "--quiet", *argv])
+        backfill.main()
+        return sorted(
+            json.loads(line)["id"]
+            for line in event_log.iter_event_lines(tmp_path / "events.jsonl")
+        )
 
-    # Rotation archives the 20-day-old event, leaving only the 1-day-old event
+    return run
+
+
+@pytest.mark.parametrize("argv", [[], ["--days", "2"], ["--days", "30"]])
+@pytest.mark.parametrize("quiet_secs", [3600, 0], ids=["plain", "gz"])
+def test_backfill_after_rotation_adds_no_duplicates(log, tmp_path, monkeypatch, argv, quiet_secs):
+    import maintain
+
+    monkeypatch.setattr(maintain, "QUIET_SECS", quiet_secs)
+    before = log()
+    assert len(before) == 2
     maintain.rotate_events(tmp_path)
-    assert len(events_file.read_text().splitlines()) == 1
-    assert len(list(tmp_path.glob("events-archive-*.jsonl.gz"))) == 1
-
-    # Now --days 2 runs on the same transcript (mtime is today): must add 0 lines
-    monkeypatch.setattr(sys, "argv", ["backfill.py", "--days", "2", "--quiet"])
-    backfill.main()
-    assert len(events_file.read_text().splitlines()) == 1
+    assert not (tmp_path / "events.jsonl").exists()
+    assert log(*argv) == before
 
 
-def test_backfill_full_history_after_rotation_dedupes_against_archives(tmp_path, monkeypatch):
-    """Full-history backfill (without --days) must load existing IDs from
-    archives too, so already-rotated events are never duplicated."""
-    from datetime import datetime, timedelta, timezone
+def test_days_window_reaches_unseen_older_events(log):
+    assert len(log("--days", "2")) == 1
+    assert len(log("--days", "30")) == 2
+
+
+def test_numeric_timestamps_are_not_duplicated_after_rotation(log, tmp_path, monkeypatch):
+    """Codex transcripts can carry millisecond timestamps."""
+    import time
     import backfill
     import maintain
 
-    now = datetime.now(timezone.utc)
-    old_ts = (now - timedelta(days=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    recent_ts = (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    events_file = tmp_path / "events.jsonl"
-    monkeypatch.setattr(backfill, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(backfill, "EVENTS_FILE", events_file)
-    monkeypatch.setattr(backfill, "LOCK_FILE", tmp_path / ".rotate.lock")
-    monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
-
-    t = _write_dated_transcript(tmp_path, "hist-sess", [
-        ("Read", "/old.py", old_ts),
-        ("Edit", "/new.py", recent_ts),
-    ])
-    monkeypatch.setattr(backfill, "find_claude_code_sessions", lambda: [t])
-    monkeypatch.setattr(backfill, "find_codex_sessions", lambda: [])
-    monkeypatch.setattr(backfill, "find_openclaw_sessions", lambda: [])
-
-    monkeypatch.setattr(sys, "argv", ["backfill.py", "--quiet"])
-    backfill.main()
+    event = {"v": 1, "id": "cx-t1", "ts": int(time.time() * 1000) - 5000,
+             "event": "ToolUse", "tool": "Bash"}
+    monkeypatch.setattr(backfill, "parse_claude_code", lambda path: [dict(event)])
+    assert log("--days", "2") == ["cx-t1"]
     maintain.rotate_events(tmp_path)
-    assert len(events_file.read_text().splitlines()) == 1
+    assert log("--days", "2") == ["cx-t1"]
 
-    # Re-run full history backfill: must find the old id in the archive and skip it
-    backfill.main()
-    assert len(events_file.read_text().splitlines()) == 1
+
+def test_unreadable_archive_stops_backfill(log, tmp_path, capsys):
+    """Its ids are unknown, so writing could duplicate events."""
+    from datetime import datetime, timezone
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    (tmp_path / f"events-archive-{stamp}.jsonl.gz").write_bytes(b"not gzip")
+    assert log() == []
+    assert "backfill skipped" in capsys.readouterr().err
+    import backfill
+    os.close(backfill.acquire_rotate_lock(timeout=0))  # lock was released
 
 
 def test_load_existing_ids_streams_without_read_text(tmp_path, monkeypatch):

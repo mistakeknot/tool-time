@@ -648,7 +648,7 @@ class TestRunAnalysis:
 
     def test_same_result_before_and_after_rotation(self, tmp_path, monkeypatch):
         """analyze.py must give the identical answer before and after
-        maintain.rotate_events archives events older than ACTIVE_DAYS."""
+        maintain.rotate_events moves the log into an archive."""
         import maintain
 
         monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
@@ -675,10 +675,18 @@ class TestRunAnalysis:
         with patch("analyze.EVENTS_FILE", events_file):
             before = run_analysis(since=since, tz=timezone.utc)
             maintain.rotate_events(tmp_path)
-            assert list(tmp_path.glob("events-archive-*.jsonl.gz")), "rotation must have archived old events"
+            assert not events_file.exists(), "rotation must have moved the log"
             after = run_analysis(since=since, tz=timezone.utc)
 
         before.pop("generated")
         after.pop("generated")
         assert after == before
         assert after["event_count"] == 7
+
+    def test_timezone_naive_timestamp_counts_as_utc(self, tmp_path):
+        events_file = tmp_path / "events.jsonl"
+        events_file.write_text(json.dumps({
+            "id": "s-1", "ts": "2026-02-01T00:00:00", "event": "PostToolUse", "tool": "Read",
+        }) + "\n")
+        with patch("analyze.EVENTS_FILE", events_file):
+            assert len(load_all_events(since=datetime(2026, 1, 1, tzinfo=timezone.utc))) == 1

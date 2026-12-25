@@ -5,6 +5,7 @@
 # warning as session context
 # On SessionEnd, detaches one background maintenance pipeline and returns fast
 set -uo pipefail
+umask 077  # the log holds project and file paths: keep it private to the user
 trap 'exit 0' ERR
 
 DATA_DIR="$HOME/.claude/tool-time"
@@ -31,7 +32,7 @@ EVENT_NAME=$(echo "$INPUT" | jq -r '.hook_event_name // ""')
 #   4. maintain.py (ALWAYS — owns rotation and digest tripwires)
 #   5. backfill.py --days 2 --quiet (rate-limited to once per 6h; supplies
 #      error-observable `event:"ToolUse"` records from transcripts)
-#   6. edit_stats.py --days 7 (rate-limited to once per 24h)
+#   6. edit_stats.py --days 7 (skipped while its output is under 24h old)
 # A failure in any step must not stop later steps. Paths are passed as argv,
 # never interpolated into a shell command string.
 if [ "$EVENT_NAME" = "SessionEnd" ]; then

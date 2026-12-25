@@ -21,7 +21,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from event_log import archive_files, iter_event_lines
+from event_log import archive_segments, iter_event_lines
 
 WINDOW_DAYS = [30, 90]
 
@@ -74,8 +74,8 @@ def collect_usage(
     now: datetime,
     warnings: list[str],
 ) -> tuple[dict[str, dict[str, Any]], list[str], int]:
-    """Stream completed archives and events.jsonl for MCP server usage and
-    skill invocations.
+    """Scan the live log and archives for MCP server usage and skill
+    invocations.
 
     Returns (usage, skill_events_30d, events_scanned) where usage maps
     the source-qualified server identity (e.g. "plugin:interknow/qmd",
@@ -87,30 +87,22 @@ def collect_usage(
     usage: dict[str, dict[str, Any]] = {}
     skill_events_30d: list[str] = []
     events_scanned = 0
-    archives = archive_files(events_file.parent)
-    if not events_file.exists() and not archives:
+    if not events_file.exists() and not archive_segments(events_file.parent):
         warnings.append(f"events file not found: {events_file}")
         return usage, skill_events_30d, events_scanned
 
     def _on_error(path: Path, exc: Exception) -> None:
-        if path == events_file:
-            warnings.append(f"events file unreadable: {exc}")
+        warnings.append(f"events file unreadable: {path.name}: {exc}")
 
     cutoff_30 = now - timedelta(days=30)
     cutoff_90 = now - timedelta(days=90)
-    for line in iter_event_lines(
-        events_file.parent,
-        events_file=events_file,
-        on_error=_on_error,
-    ):
-        if not line.strip():
-            continue
+    for line in iter_event_lines(events_file, on_error=_on_error):
         try:
             ev = json.loads(line)
-            if not isinstance(ev, dict):
-                continue
             ts = datetime.fromisoformat(ev["ts"].replace("Z", "+00:00"))
-        except (json.JSONDecodeError, KeyError, TypeError, ValueError, AttributeError):
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+        except (ValueError, KeyError, TypeError, AttributeError):
             continue
         events_scanned += 1
         if ev.get("event") not in ("PostToolUse", "ToolUse"):

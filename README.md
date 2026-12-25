@@ -47,7 +47,7 @@ Rig audit mode: joins your usage data against every registered MCP server and en
 
 ### Proactive digest
 
-You don't have to remember to run `/tool-time`. On SessionEnd the hook returns immediately and detaches one background pipeline that refreshes stats (`summarize.py`), rotates old events into gzip archives, and writes a one-to-two-line digest (`maintain.py`); on SessionStart the hook surfaces it as session context — only when something is notable (pipeline broken, maintenance stalled, error-rate spike, several unused servers). Healthy rig = silent digest.
+You don't have to remember to run `/tool-time`. On SessionEnd the hook returns immediately and detaches one background pipeline that refreshes stats (`summarize.py`), rotates an oversized log into archives, and writes a one-to-two-line digest (`maintain.py`); on SessionStart the hook surfaces it as session context — only when something is notable (pipeline broken, maintenance stalled, error-rate spike, several unused servers). Healthy rig = silent digest.
 
 ## How it works
 
@@ -55,10 +55,10 @@ You don't have to remember to run `/tool-time`. On SessionEnd the hook returns i
 hooks (PreToolUse, PostToolUse, SessionStart, SessionEnd)
   │
   ▼
-~/.claude/tool-time/events.jsonl    ← active 10-day JSONL log
-  │  (+ events-archive-*.jsonl.gz)  ← older history streamed via event_log.py
+~/.claude/tool-time/events.jsonl    ← live JSONL log
+  │  (+ events-archive-*)           ← rotated segments, read via event_log.py
   │
-  ├──▶ summarize.py (detached)      ← streaming 7-day per-project aggregation (active log only)
+  ├──▶ summarize.py (detached)      ← streaming 7-day per-project aggregation
   │      │
   │      ▼
   │    ~/.claude/tool-time/stats.json   ← calls, errors, rejections, last_used per tool
@@ -70,9 +70,9 @@ hooks (PreToolUse, PostToolUse, SessionStart, SessionEnd)
   │             ▼
   │           Cloudflare Worker + D1    ← community dashboard
   │
-  ├──▶ analyze.py / rig.py (demand) ← stream archives + active log → analysis.json / rig.json
+  ├──▶ analyze.py / rig.py (demand) ← read the whole log → analysis.json / rig.json
   │
-  └──▶ maintain.py (detached)       ← streaming 10-day rotation (24h gate), seq/tmp GC, digest.txt
+  └──▶ maintain.py (detached)       ← digest.txt, log rotation, seq/tmp GC
          │
          ▼
        digest.txt ──▶ SessionStart surfaces it (or warns if maintenance hasn't run)

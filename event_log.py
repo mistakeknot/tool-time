@@ -1,120 +1,123 @@
 #!/usr/bin/env python3
-"""Streaming reader over tool-time event logs (gzip archives + active events.jsonl).
+"""Streaming reader for the tool-time event log.
 
-Shares the ACTIVE_DAYS retention window constant with maintain.py and
-backfill.py, plus a fast-path UTC timestamp check so readers and rotation can
-skip older lines without full JSON parsing.
+The log is events.jsonl (live, appended by hook.sh and backfill.py) plus the
+segments maintain.py has rotated out: events-archive-<UTC stamp>.jsonl, later
+compressed to .jsonl.gz. A plain segment is always complete, so it wins while
+both forms exist. The stamp is the rotation time: nothing in a segment was
+written after it.
 """
 
 import gzip
+import os
 import re
+import sys
 import zlib
 from collections.abc import Callable, Iterator
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-# Days kept in the active events.jsonl file (summarize.py needs 7 days).
-ACTIVE_DAYS = 10
-
-_ARCHIVE_GLOB = "events-archive-*.jsonl.gz"
-_ARCHIVE_NAME_RE = re.compile(
-    r"^events-archive-(\d{8}T\d{6}Z)(?:-(\d+))?\.jsonl\.gz$"
-)
-# Raw `"ts":` cannot appear inside a JSON string because inner quotes are
-# escaped. Match standard UTC ISO-8601 values only; anything unusual returns
-# None so the caller falls back to full JSON parsing.
-_FAST_TS_RE = re.compile(
-    rb'(?:[{,\s])"ts"\s*:\s*"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?(?:Z|\+00:00)"'
+_ARCHIVE_RE = re.compile(r"^(events-archive-(\d{8}T\d{6}Z)(?:-(\d+))?\.jsonl)(?:\.gz)?$")
+# Tolerance for a clock step between writing an event and rotating it.
+_STAMP_MARGIN = timedelta(days=1)
+# UTC ISO-8601 only; anything else is left for the caller to parse.
+_UTC_TS_RE = re.compile(
+    rb'[{,\s]"ts"\s*:\s*"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?(?:Z|\+00:00)"'
 )
 
 
-def fast_utc_ts_prefix(raw_line: bytes) -> bytes | None:
-    """Return the YYYY-MM-DDTHH:MM:SS UTC prefix from a raw JSONL line when
-    unambiguous, or None to fall back to full JSON parsing."""
-    if raw_line.count(b'"ts"') != 1:
+def archive_stamp(path: Path) -> datetime | None:
+    """Rotation time from an archive's name, or None if it is not one of ours."""
+    m = _ARCHIVE_RE.match(path.name)
+    if m is None:
         return None
-    m = _FAST_TS_RE.search(raw_line)
-    return m.group(1) if m else None
+    try:
+        return datetime.strptime(m.group(2), "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
 
 
-def is_before_cutoff_fast(raw_line: bytes, cutoff_sec: bytes) -> bool:
-    """True when fast-path extraction proves the line's timestamp is strictly
-    before cutoff_sec (UTC YYYY-MM-DDTHH:MM:SS). Returns False whenever
-    uncertain so the caller falls back to full parsing."""
-    ts_prefix = fast_utc_ts_prefix(raw_line)
-    return ts_prefix is not None and ts_prefix < cutoff_sec
+def archive_segments(data_dir: Path) -> list[Path]:
+    """Every archived segment once, by its plain .jsonl path, oldest first."""
+    found: dict[Path, tuple[datetime, int]] = {}
+    for path in data_dir.glob("events-archive-*.jsonl*"):
+        stamp = archive_stamp(path)
+        if stamp is not None:
+            m = _ARCHIVE_RE.match(path.name)
+            found[data_dir / m.group(1)] = (stamp, int(m.group(3) or 0))
+    return sorted(found, key=found.__getitem__)
 
 
-def _archive_sort_key(path: Path) -> tuple[str, int, str]:
-    m = _ARCHIVE_NAME_RE.match(path.name)
-    if m:
-        stamp = m.group(1)
-        seq = int(m.group(2)) if m.group(2) else 0
-        return (stamp, seq, path.name)
-    return ("", 0, path.name)
-
-
-def archive_files(data_dir: Path) -> list[Path]:
-    """Return completed gzip archives in chronological order.
-
-    Pending archives (*.pending) and temp files (*.tmp) are ignored.
-    """
-    if not data_dir.is_dir():
-        return []
-    return sorted(data_dir.glob(_ARCHIVE_GLOB), key=_archive_sort_key)
+def is_before(raw_line: bytes, cutoff_sec: bytes) -> bool:
+    """True only when the line is certainly older than cutoff_sec (UTC,
+    YYYY-MM-DDTHH:MM:SS). A raw `"ts"` cannot occur inside a JSON string (its
+    quotes would be escaped); lines with \\u escapes or several "ts" keys are
+    never judged here."""
+    if raw_line.count(b'"ts"') != 1 or b"\\u" in raw_line:
+        return False
+    m = _UTC_TS_RE.search(raw_line)
+    return m is not None and m.group(1) < cutoff_sec
 
 
 def iter_event_lines(
-    data_dir: Path,
-    *,
+    events_file: Path,
     since: datetime | None = None,
-    include_archives: bool = True,
-    events_file: Path | None = None,
     on_error: Callable[[Path, Exception], None] | None = None,
-) -> Iterator[str]:
-    """Stream text lines from completed archives (oldest first) and then
-    events.jsonl.
+) -> Iterator[bytes]:
+    """Yield raw lines from the archives, oldest first, then the live file.
 
-    Tolerant of unreadable, corrupt, or truncated archives: skips the bad
-    archive (optionally notifying on_error) and continues with the rest.
-    When `since` is given, lines whose fast-path UTC timestamp is strictly
-    before `since` are skipped without decoding or JSON parsing; unusual
-    lines are yielded so the caller can parse them accurately.
+    `since` skips whole segments and single lines that are certainly older; the
+    caller still checks the rest. Without on_error, an unreadable archive is
+    reported on stderr and skipped, and an unreadable live file raises.
     """
-    cutoff_sec: bytes | None = None
-    if since is not None:
-        since_utc = (
-            since.replace(tzinfo=timezone.utc)
-            if since.tzinfo is None
-            else since.astimezone(timezone.utc)
-        )
-        cutoff_sec = since_utc.strftime("%Y-%m-%dT%H:%M:%S").encode("ascii")
+    data_dir = events_file.parent
+    cutoff = since.astimezone(timezone.utc) if since is not None else None
+    cutoff_sec = cutoff.strftime("%Y-%m-%dT%H:%M:%S").encode() if cutoff else b""
 
-    if include_archives:
-        for archive in archive_files(data_dir):
-            try:
-                with gzip.open(archive, "rb") as f:
-                    for raw_line in f:
-                        if cutoff_sec is not None and is_before_cutoff_fast(
-                            raw_line, cutoff_sec
-                        ):
-                            continue
-                        yield raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-            except (OSError, EOFError, zlib.error) as exc:
-                if on_error is not None:
-                    on_error(archive, exc)
+    # Open the live file before listing segments: a rotation in between then
+    # shows up as a segment with the same inode (skipped), not as a gap.
+    live = None
+    try:
+        live = open(events_file, "rb")
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        if on_error is None:
+            raise
+        on_error(events_file, exc)
+    try:
+        for plain in archive_segments(data_dir):
+            if cutoff and archive_stamp(plain) < cutoff - _STAMP_MARGIN:
                 continue
-
-    active = events_file if events_file is not None else (data_dir / "events.jsonl")
-    if active.exists():
-        try:
-            with open(active, "rb") as f:
-                for raw_line in f:
-                    if cutoff_sec is not None and is_before_cutoff_fast(
-                        raw_line, cutoff_sec
+            path = plain
+            try:
+                try:
+                    f = open(plain, "rb")
+                except FileNotFoundError:
+                    path = plain.with_name(plain.name + ".gz")
+                    f = gzip.open(path, "rb")
+                with f:
+                    if live and path is plain and os.path.sameopenfile(
+                        f.fileno(), live.fileno()
                     ):
                         continue
-                    yield raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-        except OSError as exc:
-            if on_error is not None:
-                on_error(active, exc)
+                    for raw_line in f:
+                        if not (cutoff_sec and is_before(raw_line, cutoff_sec)):
+                            yield raw_line
+            except (OSError, EOFError, zlib.error) as exc:
+                if on_error is not None:
+                    on_error(path, exc)
+                else:
+                    print(f"tool-time: skipped {path.name}: {exc}", file=sys.stderr)
+        if live:
+            try:
+                for raw_line in live:
+                    if not (cutoff_sec and is_before(raw_line, cutoff_sec)):
+                        yield raw_line
+            except OSError as exc:
+                if on_error is None:
+                    raise
+                on_error(events_file, exc)
+    finally:
+        if live:
+            live.close()

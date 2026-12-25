@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """tool-time deep analytics engine.
 
-Streams events from completed gzip archives and ~/.claude/tool-time/events.jsonl
-(via event_log.py) and produces a rich analysis.json with session classification,
+Streams all events (live log and archives, via event_log.py) and produces a rich analysis.json with session classification,
 tool chains, trends, time patterns, and source comparison. Runs on-demand (not on
 every SessionEnd like summarize.py).
 
@@ -146,7 +145,8 @@ def parse_timestamp(ts_raw: Any) -> datetime | None:
         if isinstance(ts_raw, (int, float)):
             return datetime.fromtimestamp(ts_raw / 1000, tz=timezone.utc)
         if isinstance(ts_raw, str) and ts_raw:
-            return datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+            ts = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+            return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
     except (ValueError, OSError, OverflowError):
         pass
     return None
@@ -160,22 +160,16 @@ def load_all_events(
     project: str | None = None,
     source: str | None = None,
 ) -> list[dict]:
-    """Stream events from completed archives and events.jsonl with optional filters.
+    """Load events from the live log and archives with optional filters.
 
     All timestamps are normalized to timezone-aware UTC datetime objects
     stored as event["_ts"] for internal use.
     """
     events: list[dict] = []
-    for line in iter_event_lines(
-        EVENTS_FILE.parent,
-        since=since,
-        events_file=EVENTS_FILE,
-    ):
-        if not line.strip():
-            continue
+    for line in iter_event_lines(EVENTS_FILE, since=since):
         try:
             event = json.loads(line)
-        except json.JSONDecodeError:
+        except ValueError:  # malformed JSON or UTF-8
             continue
         if not isinstance(event, dict):
             continue
