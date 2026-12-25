@@ -19,7 +19,7 @@ def _line(seq: int, days_ago: float) -> str:
 
 def _archive(tmp_path, days_ago: float, suffix: str = ""):
     stamp = (NOW - timedelta(days=days_ago)).strftime("%Y%m%dT%H%M%SZ")
-    return tmp_path / f"events-archive-{stamp}{suffix}.jsonl"
+    return tmp_path / f"events-segment-{stamp}{suffix}.jsonl"
 
 
 def _ids(tmp_path, **kwargs) -> list[int]:

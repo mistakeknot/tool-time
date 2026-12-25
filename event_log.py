@@ -2,10 +2,13 @@
 """Streaming reader for the tool-time event log.
 
 The log is events.jsonl (live, appended by hook.sh and backfill.py) plus the
-segments maintain.py has rotated out: events-archive-<UTC stamp>.jsonl, later
+segments maintain.py has rotated out: events-segment-<UTC stamp>.jsonl, later
 compressed to .jsonl.gz. A plain segment is always complete, so it wins while
 both forms exist. The stamp is the rotation time: nothing in a segment was
 written after it.
+
+The events-archive-*.jsonl.gz files of versions before 0.4.5 are not read, as in
+those versions: they can hold calls that were later recorded again.
 """
 
 import gzip
@@ -19,10 +22,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-_ARCHIVE_RE = re.compile(r"^(events-archive-(\d{8}T\d{6}Z)(?:-(\d+))?\.jsonl)(?:\.gz)?$")
+_ARCHIVE_RE = re.compile(r"^(events-segment-(\d{8}T\d{6}Z)(?:-(\d+))?\.jsonl)(?:\.gz)?$")
 # Tolerance for a clock step between writing an event and rotating it.
 _STAMP_MARGIN = timedelta(days=1)
-_TEXT_FIELDS = ("id", "event", "tool", "project", "session", "source", "model", "skill", "file")
+_TEXT_FIELDS = ("event", "tool", "project", "session", "source", "model", "skill", "file")
 # UTC ISO-8601 only; anything else is left for the caller to parse.
 _UTC_TS_RE = re.compile(
     rb'[{,\s]"ts"\s*:\s*"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?(?:Z|\+00:00)"'
@@ -60,7 +63,7 @@ def archive_stamp(path: Path) -> datetime | None:
 def archive_segments(data_dir: Path) -> list[Path]:
     """Every archived segment once, by its plain .jsonl path, oldest first."""
     found: dict[Path, tuple[datetime, int]] = {}
-    for path in data_dir.glob("events-archive-*.jsonl*"):
+    for path in data_dir.glob("events-segment-*.jsonl*"):
         stamp = archive_stamp(path)
         if stamp is not None:
             m = _ARCHIVE_RE.match(path.name)
@@ -156,12 +159,7 @@ def iter_events(
     Malformed lines are skipped, and a text field that is not text (an MCP
     tool may take a structured `skill` argument) is dropped from its event.
     `accept` can reject a raw line before the costly JSON parsing.
-
-    Each transcript event is yielded once: before 0.4.5, backfill could record
-    one again after it had been archived. Its id is unique. Hook ids are not,
-    so equal ones are different calls and all are kept.
     """
-    seen: set[str] = set()
     for raw_line in iter_event_lines(events_file, since=since, on_error=on_error):
         if accept is not None and not accept(raw_line):
             continue
@@ -174,8 +172,4 @@ def iter_events(
         for field in _TEXT_FIELDS:
             if not isinstance(event.get(field, ""), str):
                 del event[field]
-        if event.get("event") == "ToolUse" and event.get("id"):
-            if event["id"] in seen:
-                continue
-            seen.add(event["id"])
         yield event

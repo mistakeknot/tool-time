@@ -117,7 +117,7 @@ def _write_atomic(
 def rotate_events(data_dir: Path) -> None:
     """Move an oversized events.jsonl aside, then compress quiet segments.
 
-    Rotation is one atomic rename to events-archive-<UTC stamp>.jsonl; the next
+    Rotation is one atomic rename to events-segment-<UTC stamp>.jsonl; the next
     append creates a new events.jsonl. No line is read, moved or judged, so
     hook.sh needs no lock: an append that opened the file just before the
     rename lands in the segment, which every reader reads.
@@ -161,11 +161,11 @@ def _plain_segments(data_dir: Path) -> list[Path]:
 def _rotate_locked(data_dir: Path, events_file: Path) -> None:
     if _oversized(events_file):
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        segment = data_dir / f"events-archive-{stamp}.jsonl"
+        segment = data_dir / f"events-segment-{stamp}.jsonl"
         n = 0
         while segment in archive_segments(data_dir):
             n += 1
-            segment = data_dir / f"events-archive-{stamp}-{n}.jsonl"
+            segment = data_dir / f"events-segment-{stamp}-{n}.jsonl"
         os.rename(events_file, segment)
 
     for segment in _plain_segments(data_dir):
@@ -186,7 +186,7 @@ def _compress(data_dir: Path, segment: Path) -> None:
             copied = src.tell()
 
     gz_file = segment.with_name(segment.name + ".gz")
-    _write_atomic(data_dir, ".events-archive-", gz_file, write_gz)
+    _write_atomic(data_dir, ".events-segment-", gz_file, write_gz)
     _fsync_dir(data_dir)  # the .gz must survive power loss before the unlink
     if segment.stat().st_size == copied:
         segment.unlink()

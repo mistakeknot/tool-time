@@ -56,7 +56,7 @@ hooks (PreToolUse, PostToolUse, SessionStart, SessionEnd)
   │
   ▼
 ~/.claude/tool-time/events.jsonl    ← live JSONL log
-  │  (+ events-archive-*)           ← rotated segments, read via event_log.py
+  │  (+ events-segment-*)           ← rotated segments, read via event_log.py
   │
   ├──▶ summarize.py (detached)      ← streaming 7-day per-project aggregation
   │      │

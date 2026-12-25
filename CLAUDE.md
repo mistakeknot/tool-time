@@ -94,7 +94,7 @@ parsed by backfill until the next run; that lag is immaterial against a 7-day wi
 never double-counts.
 
 **Rotation renames, it never rewrites.** Once `events.jsonl` exceeds
-`ROTATE_SIZE_BYTES`, `maintain.py` renames it to `events-archive-<UTC stamp>.jsonl` and
+`ROTATE_SIZE_BYTES`, `maintain.py` renames it to `events-segment-<UTC stamp>.jsonl` and
 the next append creates a new file. A segment is gzipped an hour later, when no append
 can still be on its way into it, and the plain file is removed only once its `.gz` is
 safely on disk. So hook.sh needs no lock, and a kill at any step loses and repeats
@@ -102,9 +102,12 @@ nothing. Do not go back to filtering or moving lines: rewriting a live file lose
 
 Archives are never deleted. Anything that counts goes through `event_log.iter_events()`,
 which reads them plus `events.jsonl` and, given `since`, skips segments rotated before
-then. Never count from `events.jsonl` alone: it may be minutes old. It also drops
-repeats of a transcript event that older versions could leave behind. Timestamps go through
-`event_log.parse_ts()`, never a parser of your own.
+then. Never count from `events.jsonl` alone: it may be minutes old. Timestamps go
+through `event_log.parse_ts()`, never a parser of your own.
+
+The `events-archive-*.jsonl.gz` files of versions before 0.4.5 stay on disk unread, as
+they always were. Those versions could record an archived call again, or under another
+id, so counting them would inflate every report.
 
 **Downgrading below 0.4.5** loses no data, but older versions neither read the segments
 nor check them for duplicates: their backfill records archived calls a second time.

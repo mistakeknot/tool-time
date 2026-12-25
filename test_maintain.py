@@ -73,7 +73,7 @@ def _write_rig(data_dir: Path, zero_use: list, scanned: int = 5000,
 def _archive_files(data_dir: Path) -> list[Path]:
     # Rotation order == creation order; sort by mtime with name tiebreak.
     return sorted(
-        data_dir.glob("events-archive-*.jsonl.gz"),
+        data_dir.glob("events-segment-*.jsonl.gz"),
         key=lambda p: (p.stat().st_mtime, p.name),
     )
 
@@ -95,7 +95,7 @@ def _all_lines(data_dir: Path) -> list[str]:
 
 
 def _segments(data_dir: Path) -> list[Path]:
-    return sorted(data_dir.glob("events-archive-*.jsonl"))
+    return sorted(data_dir.glob("events-segment-*.jsonl"))
 
 
 class TestRotation:
@@ -109,7 +109,7 @@ class TestRotation:
         events.write_text(_make_line(days_ago=200) + "\n")
         rotate_events(tmp_path)
         assert events.exists()
-        assert list(tmp_path.glob("events-archive-*")) == []
+        assert list(tmp_path.glob("events-segment-*")) == []
 
     def test_missing_file_is_noop(self, tmp_path):
         rotate_events(tmp_path)
@@ -144,7 +144,7 @@ class TestRotation:
         now = datetime.now(timezone.utc)
         old = now - timedelta(days=2)
         stamp = now if fresh == "stamp" else old
-        segment = tmp_path / f"events-archive-{stamp:%Y%m%dT%H%M%SZ}.jsonl"
+        segment = tmp_path / f"events-segment-{stamp:%Y%m%dT%H%M%SZ}.jsonl"
         segment.write_text("x\n")
         if fresh == "stamp":
             os.utime(segment, (old.timestamp(), old.timestamp()))
@@ -161,7 +161,7 @@ class TestRotation:
 
     def test_unknown_files_are_left_alone(self, tmp_path, monkeypatch):
         monkeypatch.setattr(maintain, "QUIET_SECS", 0)
-        mine = tmp_path / "events-archive-manual-backup.jsonl"
+        mine = tmp_path / "events-segment-manual-backup.jsonl"
         mine.write_text("keep\n")
         rotate_events(tmp_path)
         assert mine.read_text() == "keep\n"
@@ -182,7 +182,7 @@ class TestRotation:
     def test_segment_that_grows_while_compressing_is_kept(self, tmp_path, monkeypatch):
         monkeypatch.setattr(maintain, "QUIET_SECS", 0)
         first, late = _make_line(1, seq=1), _make_line(0, seq=2)
-        segment = tmp_path / "events-archive-20260101T000000Z.jsonl"
+        segment = tmp_path / "events-segment-20260101T000000Z.jsonl"
         segment.write_text(first + "\n")
         real_replace = os.replace
 
@@ -214,7 +214,7 @@ class TestRotation:
         moment of failure and again after the next run."""
         events = tmp_path / "events.jsonl"
         expected = [_make_line(1, seq=i) for i in range(5)]
-        earlier = tmp_path / "events-archive-20260101T000000Z.jsonl"
+        earlier = tmp_path / "events-segment-20260101T000000Z.jsonl"
         earlier.write_text("\n".join(expected[:2]) + "\n")
         os.utime(earlier, (0, 0))
         events.write_text("\n".join(expected[2:]) + "\n")
@@ -603,7 +603,7 @@ class TestTmpGc:
         stale = time.time() - 2 * 86400
         old_events = tmp_path / ".events-abc123.tmp"
         old_events.write_text("stranded")
-        old_archive = tmp_path / ".events-archive-def456.tmp"
+        old_archive = tmp_path / ".events-segment-def456.tmp"
         old_archive.write_text("stranded")
         os.utime(old_events, (stale, stale))
         os.utime(old_archive, (stale, stale))
@@ -625,7 +625,7 @@ class TestTmpGc:
     def test_sweeps_stale_stats_tmps_and_spares_archives(self, tmp_path):
         stale = time.time() - 2 * 86400
         tmp = tmp_path / ".stats-dead.tmp"
-        archive = tmp_path / "events-archive-20260101T000000Z.jsonl"
+        archive = tmp_path / "events-segment-20260101T000000Z.jsonl"
         for p in (tmp, archive):
             p.write_text("x")
             os.utime(p, (stale, stale))

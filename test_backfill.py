@@ -303,12 +303,12 @@ def test_rotation_defers_while_backfill_holds_the_lock(tmp_path, monkeypatch):
         os.close(lock_fd)
 
     assert events.read_text() == before, "rotation moved the file mid-backfill"
-    assert not list(tmp_path.glob("events-archive-*"))
+    assert not list(tmp_path.glob("events-segment-*"))
 
     # ...and once the lock is free, it does rotate — otherwise the assertion
     # above would pass for the wrong reason (e.g. nothing was old enough).
     maintain.rotate_events(tmp_path)
-    assert list(tmp_path.glob("events-archive-*.jsonl")), (
+    assert list(tmp_path.glob("events-segment-*.jsonl")), (
         "control failed: rotation never archives, so the skip proved nothing"
     )
 
@@ -476,26 +476,33 @@ def _counts(tmp_path, monkeypatch, project="/p"):
     )
 
 
-def test_calls_recorded_twice_by_older_versions_count_once(tmp_path, monkeypatch):
-    """0.4.4 archived old (or millisecond) transcript events, and its next
-    backfill, checking only the live log, wrote them again."""
+def test_archives_of_older_versions_are_never_counted(tmp_path, monkeypatch):
+    """Before 0.4.5, backfill could record an archived call again, with a
+    corrected error or, across 0.4.1, another id. Only the later copy counts,
+    as in those versions."""
     import gzip
     import time
+    import maintain
 
-    def event(eid, ts, kind="ToolUse"):
-        return json.dumps({"v": 1, "id": eid, "ts": ts, "event": kind, "tool": "mcp__s__do",
-                           "project": "/p", "error": None, "session": eid.rsplit("-", 1)[0]}) + "\n"
+    def event(eid, error=None):
+        return json.dumps({
+            "v": 1, "id": eid, "ts": int(time.time() * 1000) - 5000, "event": "ToolUse",
+            "tool": "mcp__s__do", "project": "/p", "error": error, "session": "sess"}) + "\n"
 
-    now = time.time()
-    recent = event("sess-t1", int(now * 1000) - 5000)
-    old = event("sess-t2", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 120 * 86400)))
-    # Two different hook calls can share an id (its counter is not atomic).
-    hook = event("other-1", int(now * 1000) - 9000, "PostToolUse")
-    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
-    archive = tmp_path / f"events-archive-{stamp}.jsonl.gz"
-    archive.write_bytes(gzip.compress((recent + old + hook).encode()))
-    (tmp_path / "events.jsonl").write_text(recent + old + hook)
-    assert _counts(tmp_path, monkeypatch) == (3, 4, 4)
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    old = tmp_path / f"events-archive-{stamp}.jsonl.gz"
+    content = gzip.compress((event("sess-t1") + event("sess-2")).encode())
+    old.write_bytes(content)
+    (tmp_path / "events.jsonl").write_text(event("sess-t1", "boom") + event("sess-t2"))
+    monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
+    monkeypatch.setattr(maintain, "QUIET_SECS", 0)
+    for _state in ("live", "rotated"):
+        assert _counts(tmp_path, monkeypatch) == (2, 2, 2)
+        import summarize
+        tools = summarize.compute_tool_statistics(summarize.load_events(project="/p"))["tools"]
+        assert tools["mcp__s__do"]["errors"] == 1
+        maintain.rotate_events(tmp_path)
+    assert old.read_bytes() == content
 
 
 def test_structured_fields_do_not_stop_the_readers(tmp_path, monkeypatch):
@@ -519,7 +526,7 @@ def test_unreadable_archive_stops_backfill(log, tmp_path, capsys, content):
     from datetime import datetime, timezone
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    (tmp_path / f"events-archive-{stamp}.jsonl.gz").write_bytes(content)
+    (tmp_path / f"events-segment-{stamp}.jsonl.gz").write_bytes(content)
     assert log() == []
     assert "backfill skipped" in capsys.readouterr().err
     import backfill
