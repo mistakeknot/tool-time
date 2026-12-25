@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from event_log import iter_event_lines
+from event_log import iter_event_lines, parse_ts
 
 NOW = datetime.now(timezone.utc)
 
@@ -110,3 +110,11 @@ def test_rotation_during_a_read_leaves_no_gap_or_repeat(tmp_path, monkeypatch, m
         rotate()
         got += [json.loads(line)["id"] for line in lines]
         assert got == [1, 2]
+
+
+@pytest.mark.parametrize("raw", [
+    None, "", "yesterday", True, False, [], {}, float("nan"), float("inf"), 1e30,
+    "0001-01-01T00:00:00+05:00",
+])
+def test_parse_ts_rejects(raw):
+    assert parse_ts(raw) is None

@@ -100,9 +100,10 @@ can still be on its way into it, and the plain file is removed only once its `.g
 safely on disk. So hook.sh needs no lock, and a kill at any step loses and repeats
 nothing. Do not go back to filtering or moving lines: rewriting a live file loses them.
 
-Archives are never deleted. Every reader goes through `event_log.iter_event_lines()`,
+Archives are never deleted. Anything that counts goes through `event_log.iter_events()`,
 which reads them plus `events.jsonl` and, given `since`, skips segments rotated before
-then. Never count from `events.jsonl` alone: it may be minutes old. Timestamps go through
+then. Never count from `events.jsonl` alone: it may be minutes old. It also drops
+repeats of a transcript event that older versions could leave behind. Timestamps go through
 `event_log.parse_ts()`, never a parser of your own.
 
 **Downgrading below 0.4.5** loses no data, but older versions neither read the segments

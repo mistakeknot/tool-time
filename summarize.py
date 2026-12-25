@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from event_log import iter_event_lines, parse_ts
+from event_log import iter_events, parse_ts
 
 DATA_DIR = Path.home() / ".claude" / "tool-time"
 EVENTS_FILE = DATA_DIR / "events.jsonl"
@@ -34,7 +34,7 @@ USER_REJECTION_PREFIXES = (
 
 def is_user_rejection(error: str | None) -> bool:
     """Check if an error is a user rejection rather than a tool failure."""
-    if not error:
+    if not isinstance(error, str):
         return False
     return any(error.startswith(prefix) for prefix in USER_REJECTION_PREFIXES)
 
@@ -86,25 +86,19 @@ def load_events(
     """
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
 
-    needle_utf8: bytes | None = None
-    needle_ascii: bytes | None = None
+    accept = None
     if project:
-        needle_utf8 = json.dumps(project, ensure_ascii=False).encode("utf-8")
-        encoded_ascii = json.dumps(project, ensure_ascii=True).encode("ascii")
-        if encoded_ascii != needle_utf8:
-            needle_ascii = encoded_ascii
+        needles = {
+            json.dumps(project, ensure_ascii=ascii_only).encode()
+            for ascii_only in (False, True)
+        } | {b"\\u", b"\\/"}
+
+        def accept(raw_line: bytes) -> bool:
+            return any(needle in raw_line for needle in needles)
 
     events: list[dict[str, Any]] = []
-    for raw_line in iter_event_lines(EVENTS_FILE, since=cutoff):
-        if needle_utf8 is not None and needle_utf8 not in raw_line:
-            if needle_ascii is None or needle_ascii not in raw_line:
-                if b"\\u" not in raw_line and b"\\/" not in raw_line:
-                    continue
-        try:
-            ev = json.loads(raw_line)
-        except ValueError:  # malformed JSON or UTF-8
-            continue
-        if not isinstance(ev, dict) or (project and ev.get("project") != project):
+    for ev in iter_events(EVENTS_FILE, since=cutoff, accept=accept):
+        if project and ev.get("project") != project:
             continue
         ts = parse_ts(ev.get("ts"))
         if ts is not None and ts >= cutoff:

@@ -21,7 +21,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from event_log import archive_segments, iter_event_lines, parse_ts
+from event_log import archive_segments, iter_events, parse_ts
 
 WINDOW_DAYS = [30, 90]
 
@@ -96,12 +96,8 @@ def collect_usage(
 
     cutoff_30 = now - timedelta(days=30)
     cutoff_90 = now - timedelta(days=90)
-    for line in iter_event_lines(events_file, on_error=_on_error):
-        try:
-            ev = json.loads(line)
-        except ValueError:  # malformed JSON or UTF-8
-            continue
-        ts = parse_ts(ev.get("ts")) if isinstance(ev, dict) else None
+    for ev in iter_events(events_file, on_error=_on_error):
+        ts = parse_ts(ev.get("ts"))
         if ts is None:
             continue
         events_scanned += 1

@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from event_log import iter_event_lines, parse_ts
+from event_log import iter_events, parse_ts
 
 DATA_DIR = Path.home() / ".claude" / "tool-time"
 EVENTS_FILE = DATA_DIR / "events.jsonl"
@@ -153,14 +153,7 @@ def load_all_events(
     stored as event["_ts"] for internal use.
     """
     events: list[dict] = []
-    for line in iter_event_lines(EVENTS_FILE, since=since):
-        try:
-            event = json.loads(line)
-        except ValueError:  # malformed JSON or UTF-8
-            continue
-        if not isinstance(event, dict):
-            continue
-
+    for event in iter_events(EVENTS_FILE, since=since):
         # Must have an id
         if not event.get("id"):
             continue

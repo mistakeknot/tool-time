@@ -9,6 +9,7 @@ written after it.
 """
 
 import gzip
+import json
 import os
 import re
 import sys
@@ -16,10 +17,12 @@ import zlib
 from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 _ARCHIVE_RE = re.compile(r"^(events-archive-(\d{8}T\d{6}Z)(?:-(\d+))?\.jsonl)(?:\.gz)?$")
 # Tolerance for a clock step between writing an event and rotating it.
 _STAMP_MARGIN = timedelta(days=1)
+_TEXT_FIELDS = ("id", "event", "tool", "project", "session", "source", "model", "skill", "file")
 # UTC ISO-8601 only; anything else is left for the caller to parse.
 _UTC_TS_RE = re.compile(
     rb'[{,\s]"ts"\s*:\s*"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?(?:Z|\+00:00)"'
@@ -33,7 +36,7 @@ def parse_ts(raw: object) -> datetime | None:
     sometimes without an offset (read as UTC), or milliseconds.
     """
     try:
-        if isinstance(raw, (int, float)):
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
             return datetime.fromtimestamp(raw / 1000, tz=timezone.utc)
         if isinstance(raw, str):
             ts = datetime.fromisoformat(raw.replace("Z", "+00:00"))
@@ -140,3 +143,39 @@ def iter_event_lines(
     finally:
         if live:
             live.close()
+
+
+def iter_events(
+    events_file: Path,
+    since: datetime | None = None,
+    on_error: Callable[[Path, Exception], None] | None = None,
+    accept: Callable[[bytes], bool] | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Yield decoded events for anything that counts them.
+
+    Malformed lines are skipped, and a text field that is not text (an MCP
+    tool may take a structured `skill` argument) is dropped from its event.
+    `accept` can reject a raw line before the costly JSON parsing.
+
+    Each transcript event is yielded once: before 0.4.5, backfill could record
+    one again after it had been archived. Its id is unique. Hook ids are not,
+    so equal ones are different calls and all are kept.
+    """
+    seen: set[str] = set()
+    for raw_line in iter_event_lines(events_file, since=since, on_error=on_error):
+        if accept is not None and not accept(raw_line):
+            continue
+        try:
+            event = json.loads(raw_line)
+        except ValueError:  # malformed JSON or UTF-8
+            continue
+        if not isinstance(event, dict):
+            continue
+        for field in _TEXT_FIELDS:
+            if not isinstance(event.get(field, ""), str):
+                del event[field]
+        if event.get("event") == "ToolUse" and event.get("id"):
+            if event["id"] in seen:
+                continue
+            seen.add(event["id"])
+        yield event

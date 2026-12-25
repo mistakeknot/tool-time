@@ -455,6 +455,64 @@ def test_every_reader_counts_every_timestamp_form(log, tmp_path, monkeypatch, qu
     assert abs(server["last_used"] - recent) < timedelta(seconds=2)
 
 
+def _counts(tmp_path, monkeypatch, project="/p"):
+    """What each reader reports for the log in tmp_path."""
+    from datetime import datetime, timedelta, timezone
+    import analyze
+    import rig
+    import summarize
+
+    now = datetime.now(timezone.utc)
+    events_file = tmp_path / "events.jsonl"
+    monkeypatch.setattr(summarize, "EVENTS_FILE", events_file)
+    monkeypatch.setattr(analyze, "EVENTS_FILE", events_file)
+    tools = summarize.compute_tool_statistics(summarize.load_events(project=project))["tools"]
+    analysis = analyze.run_analysis(since=now - timedelta(days=200), tz=timezone.utc)
+    usage, _skills, _scanned = rig.collect_usage(events_file, now, [])
+    return (
+        sum(t["calls"] for t in tools.values()),
+        analysis["event_count"],
+        sum(u["calls_total"] for u in usage.values()),
+    )
+
+
+def test_calls_recorded_twice_by_older_versions_count_once(tmp_path, monkeypatch):
+    """0.4.4 archived old (or millisecond) transcript events, and its next
+    backfill, checking only the live log, wrote them again."""
+    import gzip
+    import time
+
+    def event(eid, ts, kind="ToolUse"):
+        return json.dumps({"v": 1, "id": eid, "ts": ts, "event": kind, "tool": "mcp__s__do",
+                           "project": "/p", "error": None, "session": eid.rsplit("-", 1)[0]}) + "\n"
+
+    now = time.time()
+    recent = event("sess-t1", int(now * 1000) - 5000)
+    old = event("sess-t2", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 120 * 86400)))
+    # Two different hook calls can share an id (its counter is not atomic).
+    hook = event("other-1", int(now * 1000) - 9000, "PostToolUse")
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
+    archive = tmp_path / f"events-archive-{stamp}.jsonl.gz"
+    archive.write_bytes(gzip.compress((recent + old + hook).encode()))
+    (tmp_path / "events.jsonl").write_text(recent + old + hook)
+    assert _counts(tmp_path, monkeypatch) == (3, 4, 4)
+
+
+def test_structured_fields_do_not_stop_the_readers(tmp_path, monkeypatch):
+    """hook.sh records tool_input.skill as it is, and an MCP tool may take an
+    object there."""
+    import time
+
+    good = {"v": 1, "id": "a-1", "ts": int(time.time() * 1000), "event": "PostToolUse",
+            "tool": "mcp__s__do", "project": "/p", "error": None, "source": "claude-code"}
+    odd = [{**good, "id": f"a-{i}", field: value} for i, (field, value) in enumerate(
+        [(f, v) for f in ("skill", "file", "model", "source", "session")
+         for v in ({"k": [1]}, ["x"], 7, None, True)], 2)]
+    (tmp_path / "events.jsonl").write_text(
+        "".join(json.dumps(e) + "\n" for e in [good, *odd]))
+    assert _counts(tmp_path, monkeypatch) == (26, 26, 26)
+
+
 @pytest.mark.parametrize("content", [b"not gzip", b""], ids=["corrupt", "empty"])
 def test_unreadable_archive_stops_backfill(log, tmp_path, capsys, content):
     """Its ids are unknown, so writing could duplicate events."""
