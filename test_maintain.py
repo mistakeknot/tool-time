@@ -200,15 +200,18 @@ class TestRotation:
         assert _all_lines(tmp_path) == [first, late]
 
     @pytest.mark.parametrize("after", [False, True], ids=["before", "after"])
-    @pytest.mark.parametrize("step", ["rename", "replace", "fsync", "unlink"])
-    @pytest.mark.parametrize("nth", [1, 2])
+    @pytest.mark.parametrize("step,nth", [
+        ("rename", 1),
+        *((step, nth) for step in ("fsync", "replace", "unlink") for nth in (1, 2)),
+        ("fsync", 3), ("fsync", 4),
+    ])
     @pytest.mark.parametrize("error", [SystemExit(9), OSError(28, "No space left")])
     def test_stop_at_any_step_with_appends_loses_and_repeats_nothing(
         self, tmp_path, monkeypatch, step, nth, after, error
     ):
-        """Die just before or after each file operation, while hook.sh appends
+        """Fail just before or after each file operation, while hook.sh appends
         at every one of them. Readers must see each line exactly once, at the
-        moment of death and again after the next run."""
+        moment of failure and again after the next run."""
         events = tmp_path / "events.jsonl"
         expected = [_make_line(1, seq=i) for i in range(5)]
         earlier = tmp_path / "events-archive-20260101T000000Z.jsonl"
@@ -246,7 +249,7 @@ class TestRotation:
                 rotate_events(tmp_path)
             except (SystemExit, OSError):
                 pass
-        assert calls["n"] >= 1, "the step was never reached"
+        assert calls["n"] == nth, "the step was never reached"
         assert sorted(_all_lines(tmp_path)) == sorted(expected)
         rotate_events(tmp_path)
         rotate_events(tmp_path)
@@ -312,6 +315,12 @@ class TestHasFreshEvents:
 
     def test_missing_file(self, tmp_path):
         assert not has_fresh_events(tmp_path)
+
+    def test_fresh_events_just_rotated(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(maintain, "ROTATE_SIZE_BYTES", 0)
+        (tmp_path / "events.jsonl").write_text(_make_line(days_ago=0) + "\n")
+        rotate_events(tmp_path)
+        assert has_fresh_events(tmp_path)
 
     def test_malformed_only(self, tmp_path):
         (tmp_path / "events.jsonl").write_text("not json\n")

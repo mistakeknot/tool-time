@@ -26,6 +26,23 @@ _UTC_TS_RE = re.compile(
 )
 
 
+def parse_ts(raw: object) -> datetime | None:
+    """An event's `ts` as aware UTC, or None if missing or malformed.
+
+    The one timestamp parser for every reader. Transcripts supply ISO strings,
+    sometimes without an offset (read as UTC), or milliseconds.
+    """
+    try:
+        if isinstance(raw, (int, float)):
+            return datetime.fromtimestamp(raw / 1000, tz=timezone.utc)
+        if isinstance(raw, str):
+            ts = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            return ts.astimezone(timezone.utc) if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+    except (ValueError, OSError, OverflowError):
+        pass
+    return None
+
+
 def archive_stamp(path: Path) -> datetime | None:
     """Rotation time from an archive's name, or None if it is not one of ours."""
     m = _ARCHIVE_RE.match(path.name)
@@ -95,6 +112,8 @@ def iter_event_lines(
                     f = open(plain, "rb")
                 except FileNotFoundError:
                     path = plain.with_name(plain.name + ".gz")
+                    if path.stat().st_size == 0:  # gzip reads this as no lines
+                        raise EOFError("empty archive")
                     f = gzip.open(path, "rb")
                 with f:
                     if live and path is plain and os.path.sameopenfile(

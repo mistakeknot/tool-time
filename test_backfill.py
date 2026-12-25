@@ -402,26 +402,66 @@ def test_days_window_reaches_unseen_older_events(log):
     assert len(log("--days", "30")) == 2
 
 
-def test_numeric_timestamps_are_not_duplicated_after_rotation(log, tmp_path, monkeypatch):
-    """Codex transcripts can carry millisecond timestamps."""
-    import time
+@pytest.mark.parametrize("quiet_secs", [None, 3600, 0], ids=["live", "plain", "gz"])
+def test_every_reader_counts_every_timestamp_form(log, tmp_path, monkeypatch, quiet_secs):
+    """Real Codex parser -> backfill -> each reader's own numbers. Codex
+    passes a transcript's timestamp through as it finds it."""
+    from datetime import datetime, timedelta, timezone
+    import analyze
     import backfill
     import maintain
+    import rig
+    import summarize
 
-    event = {"v": 1, "id": "cx-t1", "ts": int(time.time() * 1000) - 5000,
-             "event": "ToolUse", "tool": "Bash"}
-    monkeypatch.setattr(backfill, "parse_claude_code", lambda path: [dict(event)])
-    assert log("--days", "2") == ["cx-t1"]
-    maintain.rotate_events(tmp_path)
-    assert log("--days", "2") == ["cx-t1"]
+    now = datetime.now(timezone.utc)
+    recent, old = now - timedelta(hours=2), now - timedelta(days=9)
+    stamps = [
+        int(recent.timestamp() * 1000),
+        recent.timestamp() * 1000,
+        recent.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        recent.strftime("%Y-%m-%dT%H:%M:%S.123456+00:00"),
+        recent.strftime("%Y-%m-%dT%H:%M:%S"),
+        recent.astimezone(timezone(timedelta(hours=5))).isoformat(),
+        int(old.timestamp() * 1000),
+        old.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    ]
+    rollout = tmp_path / "rollout-x.jsonl"
+    rollout.write_text("".join(json.dumps(r) + "\n" for r in [
+        {"timestamp": stamps[0], "type": "session_meta", "payload": {"cwd": "/p"}},
+        *({"timestamp": ts, "type": "response_item", "payload": {
+            "type": "function_call", "name": "mcp__srv__do", "arguments": "{}",
+            "call_id": f"c{i}"}} for i, ts in enumerate(stamps)),
+    ]))
+    monkeypatch.setattr(backfill, "find_claude_code_sessions", lambda: [])
+    monkeypatch.setattr(backfill, "find_codex_sessions", lambda: [rollout])
+    ids = log("--days", "2")
+    assert len(ids) == 8
+    if quiet_secs is not None:
+        monkeypatch.setattr(maintain, "QUIET_SECS", quiet_secs)
+        maintain.rotate_events(tmp_path)
+    assert log("--days", "2") == ids
+
+    events_file = tmp_path / "events.jsonl"
+    monkeypatch.setattr(summarize, "EVENTS_FILE", events_file)
+    monkeypatch.setattr(analyze, "EVENTS_FILE", events_file)
+    week = summarize.load_events(days=7, project="/p")
+    assert len(week) == 6
+    assert len(analyze.load_all_events(since=now - timedelta(days=7))) == 6
+    assert len(analyze.load_all_events(since=now - timedelta(days=30))) == 8
+    usage, _skills, scanned = rig.collect_usage(events_file, now, [])
+    assert scanned == 8
+    (server,) = usage.values()
+    assert server["calls_30d"] == 8
+    assert abs(server["last_used"] - recent) < timedelta(seconds=2)
 
 
-def test_unreadable_archive_stops_backfill(log, tmp_path, capsys):
+@pytest.mark.parametrize("content", [b"not gzip", b""], ids=["corrupt", "empty"])
+def test_unreadable_archive_stops_backfill(log, tmp_path, capsys, content):
     """Its ids are unknown, so writing could duplicate events."""
     from datetime import datetime, timezone
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    (tmp_path / f"events-archive-{stamp}.jsonl.gz").write_bytes(b"not gzip")
+    (tmp_path / f"events-archive-{stamp}.jsonl.gz").write_bytes(content)
     assert log() == []
     assert "backfill skipped" in capsys.readouterr().err
     import backfill

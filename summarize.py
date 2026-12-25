@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from event_log import iter_event_lines
+from event_log import iter_event_lines, parse_ts
 
 DATA_DIR = Path.home() / ".claude" / "tool-time"
 EVENTS_FILE = DATA_DIR / "events.jsonl"
@@ -37,16 +37,6 @@ def is_user_rejection(error: str | None) -> bool:
     if not error:
         return False
     return any(error.startswith(prefix) for prefix in USER_REJECTION_PREFIXES)
-
-
-def parse_event_ts(ts_raw: str | None) -> datetime | None:
-    """Parse an event timestamp, returning None if missing or malformed."""
-    if not ts_raw:
-        return None
-    try:
-        return datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
-    except ValueError:
-        return None
 
 
 def session_of(event: dict[str, Any]) -> str:
@@ -112,15 +102,13 @@ def load_events(
                     continue
         try:
             ev = json.loads(raw_line)
-            if not isinstance(ev, dict):
-                continue
-            if project and ev.get("project") != project:
-                continue
-            ts = datetime.fromisoformat(ev["ts"].replace("Z", "+00:00"))
-            if ts >= cutoff:
-                events.append(ev)
-        except (ValueError, KeyError, TypeError, AttributeError):
+        except ValueError:  # malformed JSON or UTF-8
             continue
+        if not isinstance(ev, dict) or (project and ev.get("project") != project):
+            continue
+        ts = parse_ts(ev.get("ts"))
+        if ts is not None and ts >= cutoff:
+            events.append(ev)
     return prefer_transcript_events(events)
 
 
@@ -219,7 +207,7 @@ def compute_tool_statistics(events: list[dict[str, Any]]) -> dict[str, Any]:
             session_id = session_of(ev)
             session_file_ops[session_id].append((tool, file_path))
 
-            ts = parse_event_ts(ev.get("ts"))
+            ts = parse_ts(ev.get("ts"))
             if ts is not None and (tool not in tool_last_used or ts > tool_last_used[tool]):
                 tool_last_used[tool] = ts
 

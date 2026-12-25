@@ -102,7 +102,11 @@ nothing. Do not go back to filtering or moving lines: rewriting a live file lose
 
 Archives are never deleted. Every reader goes through `event_log.iter_event_lines()`,
 which reads them plus `events.jsonl` and, given `since`, skips segments rotated before
-then. Never read `events.jsonl` alone: it may be minutes old.
+then. Never count from `events.jsonl` alone: it may be minutes old. Timestamps go through
+`event_log.parse_ts()`, never a parser of your own.
+
+**Downgrading below 0.4.5** loses no data, but older versions neither read the segments
+nor check them for duplicates: their backfill records archived calls a second time.
 
 **Backfill and rotation share `.rotate.lock`.** Backfill's duplicate check reads the log
 once, so no rotation or second backfill may run beside it. Rotation skips quietly when
@@ -125,7 +129,7 @@ modified within 24h while `digest.txt` is stale (>48h) or missing (with `events.
 - summarize.py is pure data preparation — no opinions or thresholds
 - An unmeasured population reports None, never 0 (see Error Measurement)
 - Session-scoped edit-without-read detection (resets per session ID)
-- Cheap streaming pre-filter + exact post-parse project/time filtering (identical semantics, bounded memory)
+- Cheap streaming pre-filter + exact post-parse project/time filtering (only matching events are held in memory)
 - Use `uv` for running tests, not pip
 - No CLI flags (always uses CWD project, 7-day window)
 - Separate tables for ecosystem data (skill_stats, mcp_server_stats, plugin_usage_aggregate)

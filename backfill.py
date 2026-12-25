@@ -27,7 +27,7 @@ try:
 except ImportError:  # non-POSIX
     fcntl = None  # type: ignore[assignment]
 
-from event_log import iter_event_lines
+from event_log import iter_event_lines, parse_ts
 from parsers import (
     find_claude_code_sessions,
     find_codex_sessions,
@@ -86,19 +86,6 @@ def acquire_rotate_lock(timeout: float | None = None) -> int | None:
                     f"could not acquire {LOCK_FILE} within {timeout}s"
                 )
             time.sleep(0.25)
-
-
-def _parse_event_ts(ts_raw: object) -> datetime | None:
-    """Parse an event timestamp (ISO string or numeric ms) to aware UTC."""
-    try:
-        if isinstance(ts_raw, (int, float)):
-            return datetime.fromtimestamp(ts_raw / 1000, tz=timezone.utc)
-        if isinstance(ts_raw, str) and ts_raw:
-            ts = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
-            return ts.replace(tzinfo=timezone.utc) if ts.tzinfo is None else ts
-    except (ValueError, OSError, OverflowError):
-        pass
-    return None
 
 
 def _unreadable(path: Path, exc: Exception) -> None:
@@ -212,7 +199,7 @@ def main() -> None:
                 try:
                     for event in parse(path):
                         if min_ts is not None:
-                            ev_ts = _parse_event_ts(event.get("ts"))
+                            ev_ts = parse_ts(event.get("ts"))
                             if ev_ts is None or ev_ts < min_ts:
                                 too_old += 1
                                 continue

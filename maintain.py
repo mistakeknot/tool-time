@@ -27,7 +27,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from event_log import archive_segments, archive_stamp
+from event_log import archive_segments, archive_stamp, parse_ts
 
 try:
     import fcntl
@@ -71,19 +71,6 @@ SEQ_GC_DAYS = 7
 TMP_GC_DAYS = 1               # orphaned rotation temp files
 
 
-def _parse_iso(ts_raw: Any) -> datetime | None:
-    """Parse an ISO-8601 timestamp to an aware UTC datetime, or None."""
-    if not isinstance(ts_raw, str):
-        return None
-    try:
-        ts = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if ts.tzinfo is None:
-        ts = ts.replace(tzinfo=timezone.utc)
-    return ts
-
-
 def _line_ts(line: str) -> datetime | None:
     """Extract the event timestamp from a JSONL line, or None if malformed."""
     try:
@@ -92,7 +79,7 @@ def _line_ts(line: str) -> datetime | None:
         return None
     if not isinstance(ev, dict):
         return None
-    return _parse_iso(ev.get("ts"))
+    return parse_ts(ev.get("ts"))
 
 
 def _load_json(path: Path) -> dict[str, Any] | None:
@@ -216,24 +203,23 @@ def _fsync_dir(path: Path) -> None:
 
 
 def has_fresh_events(data_dir: Path, hours: int = FRESH_EVENTS_HOURS) -> bool:
-    """True if events.jsonl has any event newer than `hours`.
+    """True if the log has any event newer than `hours`.
 
-    Only scans the tail of the file (events are append-ordered), so the
-    check stays cheap even on a large log.
+    Only scans the tail of the live file and of a segment rotated within the
+    last hour (events are append-ordered), so the check stays cheap.
     """
-    events_file = data_dir / "events.jsonl"
-    if not events_file.exists():
-        return False
     cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
-    with open(events_file, "rb") as f:
-        f.seek(0, os.SEEK_END)
-        size = f.tell()
-        f.seek(max(0, size - DIGEST_TAIL_BYTES))
-        tail = f.read().decode("utf-8", errors="replace")
-    for line in tail.splitlines():
-        ts = _line_ts(line)
-        if ts is not None and ts >= cutoff:
-            return True
+    for path in [data_dir / "events.jsonl", *_plain_segments(data_dir)[-1:]]:
+        if not path.exists():
+            continue
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - DIGEST_TAIL_BYTES))
+            tail = f.read().decode("utf-8", errors="replace")
+        for line in tail.splitlines():
+            ts = _line_ts(line)
+            if ts is not None and ts >= cutoff:
+                return True
     return False
 
 
@@ -249,7 +235,7 @@ def build_digest_lines(data_dir: Path) -> list[str]:
     if has_fresh_events(data_dir):
         stale = stats is None
         if stats is not None:
-            generated = _parse_iso(stats.get("generated"))
+            generated = parse_ts(stats.get("generated"))
             total = stats.get("total_events")
             tools = stats.get("tools")
             if generated is None or generated < now - timedelta(days=STALE_STATS_DAYS):
@@ -329,7 +315,7 @@ def build_digest_lines(data_dir: Path) -> list[str]:
     # what to change, "2.3% error rate" does not.
     edit_stats = _load_json(data_dir / "edit_stats.json")
     if edit_stats is not None:
-        generated = _parse_iso(edit_stats.get("generated"))
+        generated = parse_ts(edit_stats.get("generated"))
         totals = edit_stats.get("totals")
         kinds = edit_stats.get("failure_kinds")
         if (
@@ -365,7 +351,7 @@ def build_digest_lines(data_dir: Path) -> list[str]:
     if rig is not None:
         meta = rig.get("meta")
         scanned = meta.get("events_scanned") if isinstance(meta, dict) else None
-        rig_generated = _parse_iso(meta.get("generated")) if isinstance(meta, dict) else None
+        rig_generated = parse_ts(meta.get("generated")) if isinstance(meta, dict) else None
         if (
             isinstance(scanned, int)
             and scanned >= RIG_MIN_EVENTS_SCANNED

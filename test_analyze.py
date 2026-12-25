@@ -27,7 +27,7 @@ from analyze import (
     is_error_event,
     load_all_events,
     normalize_tool_name,
-    parse_timestamp,
+    parse_ts,
     run_analysis,
 )
 
@@ -160,19 +160,19 @@ class TestExtractSessionId:
 
 class TestParseTimestamp:
     def test_iso_string(self):
-        ts = parse_timestamp("2026-01-15T12:00:00Z")
+        ts = parse_ts("2026-01-15T12:00:00Z")
         assert ts == datetime(2026, 1, 15, 12, 0, 0, tzinfo=timezone.utc)
 
     def test_numeric_ms(self):
         # 2026-01-15T12:00:00Z in milliseconds
         ms = int(datetime(2026, 1, 15, 12, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
-        ts = parse_timestamp(ms)
+        ts = parse_ts(ms)
         assert ts.year == 2026 and ts.month == 1 and ts.day == 15
 
     def test_invalid(self):
-        assert parse_timestamp("not-a-date") is None
-        assert parse_timestamp(None) is None
-        assert parse_timestamp("") is None
+        assert parse_ts("not-a-date") is None
+        assert parse_ts(None) is None
+        assert parse_ts("") is None
 
 
 # --- Loaders ---

@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from event_log import iter_event_lines
+from event_log import iter_event_lines, parse_ts
 
 DATA_DIR = Path.home() / ".claude" / "tool-time"
 EVENTS_FILE = DATA_DIR / "events.jsonl"
@@ -139,19 +139,6 @@ def prefer_transcript_events(events: list[dict]) -> list[dict]:
     ]
 
 
-def parse_timestamp(ts_raw: Any) -> datetime | None:
-    """Parse timestamp from either ISO string or numeric ms."""
-    try:
-        if isinstance(ts_raw, (int, float)):
-            return datetime.fromtimestamp(ts_raw / 1000, tz=timezone.utc)
-        if isinstance(ts_raw, str) and ts_raw:
-            ts = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
-            return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
-    except (ValueError, OSError, OverflowError):
-        pass
-    return None
-
-
 # --- Loaders ---
 
 def load_all_events(
@@ -179,7 +166,7 @@ def load_all_events(
             continue
 
         # Parse timestamp
-        ts = parse_timestamp(event.get("ts"))
+        ts = parse_ts(event.get("ts"))
         if ts is None:
             continue
         event["_ts"] = ts

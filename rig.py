@@ -21,7 +21,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from event_log import archive_segments, iter_event_lines
+from event_log import archive_segments, iter_event_lines, parse_ts
 
 WINDOW_DAYS = [30, 90]
 
@@ -99,10 +99,10 @@ def collect_usage(
     for line in iter_event_lines(events_file, on_error=_on_error):
         try:
             ev = json.loads(line)
-            ts = datetime.fromisoformat(ev["ts"].replace("Z", "+00:00"))
-            if ts.tzinfo is None:
-                ts = ts.replace(tzinfo=timezone.utc)
-        except (ValueError, KeyError, TypeError, AttributeError):
+        except ValueError:  # malformed JSON or UTF-8
+            continue
+        ts = parse_ts(ev.get("ts")) if isinstance(ev, dict) else None
+        if ts is None:
             continue
         events_scanned += 1
         if ev.get("event") not in ("PostToolUse", "ToolUse"):
