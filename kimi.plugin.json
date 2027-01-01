@@ -20,23 +20,23 @@
     {
       "event": "PreToolUse",
       "matcher": "Agent",
-      "command": "bash",
+      "command": "bash \"${KIMI_PLUGIN_ROOT}/hooks/agent-output-redirect.sh\"",
       "timeout": 10
     },
     {
       "event": "PostToolUse",
       "matcher": "*",
-      "command": "bash",
+      "command": "bash \"${KIMI_PLUGIN_ROOT}/hooks/hook.sh\"",
       "timeout": 5
     },
     {
       "event": "SessionStart",
-      "command": "bash",
+      "command": "bash \"${KIMI_PLUGIN_ROOT}/hooks/hook.sh\"",
       "timeout": 5
     },
     {
       "event": "SessionEnd",
-      "command": "bash",
+      "command": "bash \"${KIMI_PLUGIN_ROOT}/hooks/hook.sh\"",
       "timeout": 10
     }
   ]

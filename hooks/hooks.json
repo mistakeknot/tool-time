@@ -6,11 +6,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash",
-            "timeout": 10,
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/hooks/agent-output-redirect.sh"
-            ]
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/agent-output-redirect.sh\"",
+            "timeout": 10
           }
         ]
       }
@@ -21,11 +18,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash",
-            "timeout": 5,
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh"
-            ]
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh\"",
+            "timeout": 5
           }
         ]
       }
@@ -36,11 +30,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash",
-            "timeout": 5,
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh"
-            ]
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh\"",
+            "timeout": 5
           }
         ]
       }
@@ -51,11 +42,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash",
-            "timeout": 10,
-            "args": [
-              "${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh"
-            ]
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/hook.sh\"",
+            "timeout": 10
           }
         ]
       }
